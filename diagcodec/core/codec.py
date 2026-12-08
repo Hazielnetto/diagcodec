@@ -1,0 +1,205 @@
+"""Encode/decode de planos (H, W, C) uint8 <-> bytes .dgc.
+
+Por canal, dois streams:
+  A (LZMA2 raw): [bitmap de modo delta, se habilitado] + ancoras + pacotes de formulas/corridas
+  B: residuos 2D (zigzag) dos pixels fora de formulas, o menor entre coder aritmetico
+     (8 contextos) e LZMA2 raw.
+Layout do canal: len(A_comp) u32, len(B_comp) u32, modo_B u8, A_comp, B_comp.
+Canais RGB com inter-canal: ordem G, R, B (R e B usam o erro de predicao de G).
+"""
+import lzma
+import struct
+
+import numpy as np
+
+from . import bitstream as bs
+from .color import rgb_to_ycocg, ycocg_to_rgb
+from .entropy import encode_symbols, new_model, rc_init
+from .predictor import error_plane
+from .synthesizer import decode_ray, segment_ray
+from .topology import build_tables
+
+_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "lc": 3, "lp": 0, "pb": 0}]
+# O LZMA extremo domina o tempo de encode. Em streams B grandes ele so e tentado quando uma amostra
+# (3 trechos) indica que pode vencer o coder aritmetico. Nao afeta o formato (byte de modo).
+_LZMA_B_MAX = 1 << 20
+_SAMPLE = 1 << 17
+_EMPTY = np.empty(0, dtype=np.int64)
+_EMPTY32 = np.empty(0, dtype=np.int32)
+
+
+def _pack(data: bytes) -> bytes:
+    return lzma.compress(data, format=lzma.FORMAT_RAW, filters=_FILTERS)
+
+
+def _unpack(data: bytes) -> bytes:
+    return lzma.decompress(data, format=lzma.FORMAT_RAW, filters=_FILTERS)
+
+
+def _lzma_may_win(body_b: bytes, body_c: bytes) -> bool:
+    n = len(body_b)
+    starts = (0, (n - _SAMPLE) // 2, n - _SAMPLE)
+    sb = b"".join(body_b[s:s + _SAMPLE] for s in starts)
+    sc = b"".join(body_c[s:s + _SAMPLE] for s in starts)
+    return len(_pack(sb)) < 1.05 * len(encode_symbols(sc, sb))
+
+
+def _names(ch: int, ycocg: bool):
+    return ["Y"] if ch == 1 else ["Y", "Co", "Cg"] if ycocg else ["R", "G", "B"]
+
+
+def _tick(progress, stage, name, it, total, step):
+    """Chama o callback de andamento a cada `step` itens e ao concluir o canal."""
+    if progress is not None and (it % step == 0 or it == total):
+        progress(stage, name, it, total)
+
+
+def _channel_order(ch: int, interch: bool):
+    return [1, 0, 2] if interch else list(range(ch))
+
+
+def _error_plane(recon, tb):
+    return error_plane(recon, tb.kinds, tb.starts, tb.lens, tb.prevs, tb.cur, tb.aidx,
+                       tb.apidx, tb.anidx, tb.has)
+
+
+def _ray_args(tb, it):
+    s = int(tb.starts[it])
+    e = s + int(tb.lens[it])
+    return (tb.cur[s:e], tb.aidx[s:e], tb.apidx[s:e], tb.anidx[s:e], tb.has[s:e],
+            int(tb.prevs[it]), s, e)
+
+
+def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
+           ycocg: bool = False, interch: bool = True, progress=None) -> tuple[bytes, dict]:
+    """tol: 3 tolerancias por canal. ycocg (so RGB e T>0): croma com 2*T, sem garantia de L_inf.
+    progress(estagio, canal, feito, total) e opcional e so informa o andamento."""
+    if img.ndim == 2:
+        img = img[:, :, None]
+    h, w, ch = img.shape
+    tol = tuple(tol)
+    ycocg = ycocg and ch == 3 and tol[0] > 0
+    if ycocg:
+        img = rgb_to_ycocg(img)
+        tol = (tol[0], min(2 * tol[1], 255), min(2 * tol[2], 255))
+    interch = interch and ch == 3 and not ycocg
+    out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch)]
+    stats = {"segments": 0, "residual_px": 0, "delta_rays": 0, "rays": 0,
+             "bytes_a": 0, "bytes_b": 0, "recon": np.zeros_like(img)}
+    tb = build_tables(w, h)
+    names = _names(ch, ycocg)
+    step = max(1, tb.n_items // 100)
+    eg = _EMPTY
+    for c in _channel_order(ch, interch):
+        orig = np.ascontiguousarray(img[:, :, c], dtype=np.int64).ravel()
+        recon = np.zeros(h * w, dtype=np.int64)
+        use_eg = interch and c != 1
+        flags, body_a, body_b, body_c = [], [], bytearray(), bytearray()
+        for it in range(tb.n_items):
+            _tick(progress, "encode", names[c], it, tb.n_items, step)
+            if tb.kinds[it] == 0:
+                p = int(tb.cur[tb.starts[it]])
+                recon[p] = orig[p]
+                body_a.append(bytes([orig[p]]))
+                continue
+            cur, aidx, apidx, anidx, has, prev, s, e = _ray_args(tb, it)
+            args = (orig, recon, cur, aidx, apidx, anidx, has, prev, tol[c], degree)
+            res = segment_ray(*args, _EMPTY32, False, 0, eg, use_eg)
+            use_delta = 0
+            has_ref = bool(tb.has_ref[it])
+            if has_ref and inter:
+                abs_rec = recon[cur].copy()
+                cand = segment_ray(*args, tb.refidx[s:e], True, int(tb.ref_prevs[it]), eg, use_eg)
+                if _size(cand) < _size(res):
+                    res, use_delta = cand, 1
+                else:
+                    recon[cur] = abs_rec
+            if has_ref:
+                flags.append(use_delta)
+            kinds, lens, aqs, bqs, npk, resid, ctxs, nres = res
+            body_a.extend(bs.pack_packet(int(kinds[j]), int(lens[j]), int(aqs[j]), int(bqs[j]), b"")
+                          for j in range(npk))
+            body_b.extend(resid[:nres].tobytes())
+            body_c.extend(ctxs[:nres].tobytes())
+            stats["rays"] += 1
+            stats["delta_rays"] += use_delta
+            stats["segments"] += npk
+            stats["residual_px"] += nres
+        _tick(progress, "encode", names[c], tb.n_items, tb.n_items, step)
+        a = np.packbits(np.array(flags, dtype=np.uint8)).tobytes() if inter else b""
+        a_c = _pack(a + b"".join(body_a))
+        b_ar = encode_symbols(bytes(body_c), bytes(body_b))
+        mode, b_c = 1, b_ar
+        if len(body_b) <= _LZMA_B_MAX or _lzma_may_win(bytes(body_b), bytes(body_c)):
+            b_lz = _pack(bytes(body_b))
+            if len(b_lz) <= len(b_ar):
+                mode, b_c = 0, b_lz
+        out += [struct.pack("<IIB", len(a_c), len(b_c), mode), a_c, b_c]
+        stats["bytes_a"] += len(a_c)
+        stats["bytes_b"] += len(b_c)
+        stats["recon"][:, :, c] = recon.reshape(h, w)
+        if interch and c == 1:
+            eg = _error_plane(recon, tb)
+    if ycocg:
+        stats["recon"] = ycocg_to_rgb(stats["recon"])
+    return b"".join(out), stats
+
+
+def _size(res) -> int:
+    """Bytes (pre-LZMA) de um raio codificado: pacotes + residuos."""
+    _, lens, _, _, npk, _, _, nres = res
+    total = nres
+    for j in range(npk):
+        total += 1 if lens[j] <= 31 else 2
+    kinds = res[0]
+    total += int(((kinds[:npk] == 1) * 2).sum() + ((kinds[:npk] == 2) * 4).sum())
+    return total
+
+
+def decode(data: bytes, progress=None) -> np.ndarray:
+    w, h, ch, ycocg, inter, interch, tol, pos = bs.unpack_header(data)
+    img = np.zeros((h, w, ch), dtype=np.uint8)
+    tb = build_tables(w, h)
+    nbytes = (tb.n_flags + 7) // 8 if inter else 0
+    names = _names(ch, ycocg)
+    step = max(1, tb.n_items // 100)
+    eg = _EMPTY
+    for c in _channel_order(ch, interch):
+        la, lb, mode = struct.unpack_from("<IIB", data, pos)
+        pos += 9
+        a = np.frombuffer(_unpack(data[pos:pos + la]), dtype=np.uint8).copy()
+        raw_b = data[pos + la:pos + la + lb]
+        pos += la + lb
+        if mode == 1:
+            b = np.frombuffer(raw_b, dtype=np.uint8).copy()
+            st = rc_init(b)
+        else:
+            b = np.frombuffer(_unpack(raw_b), dtype=np.uint8).copy()
+            st = np.zeros(3, dtype=np.int64)
+        freq, total = new_model()
+        bits = np.unpackbits(a[:nbytes]) if inter else None
+        ap, fi = nbytes, 0
+        use_eg = interch and c != 1
+        recon = np.zeros(h * w, dtype=np.int64)
+        for it in range(tb.n_items):
+            _tick(progress, "decode", names[c], it, tb.n_items, step)
+            if tb.kinds[it] == 0:
+                recon[int(tb.cur[tb.starts[it]])] = a[ap]
+                ap += 1
+                continue
+            cur, aidx, apidx, anidx, has, prev, s, e = _ray_args(tb, it)
+            delta = False
+            if tb.has_ref[it]:
+                if inter:
+                    delta = bool(bits[fi])
+                    fi += 1
+            refidx = tb.refidx[s:e] if delta else _EMPTY32
+            ap = decode_ray(a, ap, recon, cur, aidx, apidx, anidx, has, prev, tol[c], delta,
+                            refidx, int(tb.ref_prevs[it]), eg, use_eg, mode, b, st, freq, total)
+        _tick(progress, "decode", names[c], tb.n_items, tb.n_items, step)
+        img[:, :, c] = recon.reshape(h, w)
+        if interch and c == 1:
+            eg = _error_plane(recon, tb)
+    if ycocg:
+        img = ycocg_to_rgb(img)
+    return img[:, :, 0] if ch == 1 else img

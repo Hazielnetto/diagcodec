@@ -221,3 +221,27 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- diagcodec ---
+# Ambiente e caches
+.venv/
+__pycache__/
+*.pyc
+*.nbi
+*.nbc
+*.egg-info/
+.pytest_cache/
+
+# Artefatos internos e segredos
+.kiro/
+*.env*
+
+# Imagens de teste grandes e arquivos gerados (mantem so a lena.bmp, usada no README)
+*.bmp
+!lena.bmp
+sample_4k*
+Sunrise.*
+teste*
+saida.*
+*.digc
+*.dgc

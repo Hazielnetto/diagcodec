@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diagcodec"
+version = "0.1.0"
+description = "Codec de imagem sem perda / near-lossless com varredura em esquadro, preditor 2D e coder aritmetico"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["image", "compression", "lossless", "near-lossless", "codec"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+dependencies = [
+    "numpy",
+    "Pillow",
+    # Sem numba o nucleo roda em Python puro (resultado identico, ~100x mais lento).
+    "numba",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+diagcodec = "diagcodec.cli:main"
+
+[tool.setuptools]
+packages = ["diagcodec", "diagcodec.core", "diagcodec.metrics", "diagcodec.tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["diagcodec/tests"]

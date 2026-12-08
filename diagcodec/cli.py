@@ -1,0 +1,168 @@
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+from PIL import Image
+
+from .core.codec import decode, encode
+from .metrics.evaluator import evaluate
+
+DEFAULT_EXT = ".digc"
+
+# nivel -> (tolerancia T, usa YCoCg-R). Medidos em fotos: cada degrau reduz o arquivo ~9-14%.
+LEVELS = {
+    "lossless": (0, False),
+    "light-1": (1, False), "light-2": (2, False), "light-3": (3, False),
+    "mid-1": (4, False), "mid-2": (5, False), "mid-3": (6, False),
+    "high-1": (8, False), "high-2": (10, False), "high-3": (12, False),
+    "ultra": (16, True),  # YCoCg-R: sem garantia de L_inf em RGB
+}
+ALIASES = {"light": "light-1", "mid": "mid-1", "high": "high-1"}
+DEFAULT_LEVEL = "light-1"
+
+
+def resolve_level(name: str) -> str:
+    return ALIASES.get(name, name)
+
+
+def is_level(name: str) -> bool:
+    return resolve_level(name) in LEVELS
+
+
+def log(msg: str) -> None:
+    print(f"[diagcodec] {msg}", file=sys.stderr, flush=True)
+
+
+class Progress:
+    """Barra de andamento por canal no stderr: atualiza a cada ~1% dos raios."""
+
+    def __init__(self):
+        self.key = None
+        self.last = -10
+        self.t0 = time.time()
+
+    def __call__(self, stage, name, done, total):
+        if self.key != (stage, name):
+            self.key, self.t0, self.last = (stage, name), time.time(), -10
+        pct = 100 * done // max(total, 1)
+        tty = sys.stderr.isatty()
+        if not tty and done < total and pct // 10 == self.last // 10:
+            return  # sem terminal (pipe/arquivo): uma linha a cada 10%
+        self.last = pct
+        bar = "#" * (pct // 5) + "." * (20 - pct // 5)
+        end = "\n" if done >= total or not tty else ""
+        cr = "\r" if tty else ""
+        print(f"{cr}[diagcodec] {stage} canal {name:<2} [{bar}] {pct:3d}% ({done}/{total})",
+              end=end, file=sys.stderr, flush=True)
+        if done >= total:
+            log(f"canal {name} concluido em {time.time() - self.t0:.1f}s")
+
+
+def load_image(path: str) -> np.ndarray:
+    im = Image.open(path)
+    if im.mode not in ("L", "RGB"):
+        raise SystemExit(f"Modo '{im.mode}' nao suportado: use imagens 8-bit L ou RGB.")
+    return np.asarray(im, dtype=np.uint8)
+
+
+def parse_encode_paths(paths):
+    """[nivel] entrada saida -> (nivel, entrada, saida). Sem nivel vale o padrao (light-1)."""
+    if len(paths) == 3:
+        if not is_level(paths[0]):
+            raise SystemExit(f"Nivel desconhecido '{paths[0]}'. Validos: "
+                             f"{', '.join(list(LEVELS) + list(ALIASES))}")
+        return resolve_level(paths[0]), paths[1], paths[2]
+    if len(paths) == 2:
+        return DEFAULT_LEVEL, paths[0], paths[1]
+    raise SystemExit("Uso: diagcodec encode [nivel] entrada saida [opcoes]")
+
+
+def cmd_encode(args):
+    t_start = time.time()
+    level, src, dst = parse_encode_paths(args.paths)
+    tol, level_ycocg = LEVELS[level]
+    if args.tolerance is not None:
+        tol = args.tolerance
+    ycocg = args.ycocg or level_ycocg
+    if not os.path.splitext(dst)[1]:
+        dst += DEFAULT_EXT
+
+    img = load_image(src)
+    h, w = img.shape[:2]
+    mode = "L" if img.ndim == 2 else "RGB"
+    log(f"lendo {src}: {w}x{h} {mode} ({img.size} bytes)")
+    if ycocg and img.ndim == 2:
+        log("aviso: YCoCg-R nao se aplica a imagens em cinza; ignorado")
+    log(f"nivel {level} -> T={tol} | grau={args.degree} | ycocg={'sim' if ycocg and img.ndim == 3 and tol > 0 else 'nao'}"
+        f" | inter-canal={'nao' if args.no_interch else 'sim'}")
+    if ycocg and img.ndim == 3 and tol > 0:
+        log("aviso: com YCoCg-R o erro maximo por pixel em RGB pode passar de T")
+
+    t0 = time.time()
+    data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
+                      progress=Progress())
+    log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
+    with open(dst, "wb") as f:
+        f.write(data)
+    log(f"gravado {dst}: {len(data)} bytes ({img.size / len(data):.2f}x) em {time.time() - t_start:.1f}s")
+
+    if args.stats:
+        m = evaluate(img, st["recon"][:, :, 0] if img.ndim == 2 else st["recon"], len(data))
+        s = min(w, h)
+        print(f"Resolucao: {w}x{h} (Nucleo: {s}x{s} | Residual: {abs(w - h)}x{s})")
+        print(f"Nivel: {level} | Tolerancia (L_inf): {tol} | Grau Max: {args.degree}")
+        print(f"Segmentos de formula: {st['segments']} | Pixels por residuo 2D: {st['residual_px']} "
+              f"({100 * st['residual_px'] // max(img.size, 1)}%) | Stream A: {st['bytes_a']} B | Stream B: {st['bytes_b']} B")
+        print(f"Tamanho Original: {img.size} bytes -> Comprimido: {len(data)} bytes "
+              f"({m['ratio']:.2f}x | {m['bpp']:.2f} bpp)")
+        print(f"Raios em modo delta: {st['delta_rays']}/{st['rays']}")
+        print(f"Qualidade: PSNR {m['psnr']:.2f} dB | Erro Maximo Real: {m['linf']}")
+
+
+def cmd_decode(args):
+    t_start = time.time()
+    with open(args.input, "rb") as f:
+        data = f.read()
+    log(f"lendo {args.input}: {len(data)} bytes")
+    img = decode(data, progress=Progress())
+    h, w = img.shape[:2]
+    log(f"decodificado em {time.time() - t_start:.1f}s: {w}x{h} {'L' if img.ndim == 2 else 'RGB'}")
+    Image.fromarray(img).save(args.output)
+    log(f"gravado {args.output} em {time.time() - t_start:.1f}s")
+    if args.stats:
+        print(f"Resolucao: {w}x{h}")
+        print(f"Comprimido: {len(data)} bytes -> Reconstruido: {img.size} bytes "
+              f"({img.size / len(data):.2f}x | {len(data) * 8 / (w * h):.2f} bpp)")
+        print(f"Tempo total: {time.time() - t_start:.1f}s")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="diagcodec")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    e = sub.add_parser(
+        "encode", help="comprime uma imagem", usage="diagcodec encode [nivel] entrada saida [opcoes]",
+        description="Niveis: lossless, light[-1..3] (padrao: light-1), mid[-1..3], high[-1..3], ultra "
+                    "(ultra usa YCoCg-R e nao garante o erro maximo em RGB).")
+    e.add_argument("paths", nargs="+", metavar="caminhos",
+                   help="nivel opcional logo apos 'encode'; saida sem extensao recebe .digc")
+    e.add_argument("--tolerance", type=int, default=None,
+                   help="erro maximo por pixel T (0 = lossless); sobrescreve o nivel")
+    e.add_argument("--degree", type=int, choices=(0, 1, 2), default=2, help="grau maximo das curvas")
+    e.add_argument("--inter", action="store_true", help="habilita modo delta inter-esquadro")
+    e.add_argument("--ycocg", action="store_true", help="RGB lossy via YCoCg-R (sem garantia de L_inf)")
+    e.add_argument("--no-interch", action="store_true", help="desliga predicao inter-canal G->R,B")
+    e.add_argument("--stats", action="store_true", help="resumo final (tamanhos, PSNR, erro maximo)")
+    e.set_defaults(fn=cmd_encode)
+    d = sub.add_parser("decode", help="reconstrói a imagem")
+    d.add_argument("input")
+    d.add_argument("output")
+    d.add_argument("--stats", action="store_true", help="resumo final da decodificacao")
+    d.set_defaults(fn=cmd_decode)
+    args = p.parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
