@@ -19,6 +19,25 @@ Sem `numba` o núcleo roda em Python puro, com resultado idêntico e cerca de 10
 `DGC_NO_JIT=1` força esse caminho. Ao editar `core/*.py`, apague `*.nbi`/`*.nbc` em
 `diagcodec/core/__pycache__`: o cache do Numba não detecta mudanças em funções chamadas de outro módulo.
 
+### Backend nativo (opcional)
+
+Um núcleo em C11 com AVX2 acelera o encode e o decode de 5x a 9x (sem `--inter`). Para compilar:
+
+```bash
+pip install -e ".[build]"          # instala o ziglang (clang) se não houver cl/gcc/clang
+python -m diagcodec.native.build   # gera diagcodec/native/lib/diagcodec_native.{dll,so}
+```
+
+O `build` usa, nesta ordem: `DC_CC`, `cl`, `gcc`, `clang`, `python -m ziglang cc`. Sem a biblioteca
+compilada (ou com ABI diferente) o codec cai sozinho no Numba/Python, com saída byte a byte idêntica.
+
+| Variável | Efeito |
+| --- | --- |
+| `DGC_NO_NATIVE=1` | não carrega a biblioteca nativa (Numba/Python) |
+| `DGC_NO_AVX2=1` | usa os kernels C escalares em vez dos AVX2 |
+
+`--inter` e imagens com 2³¹ pixels ou mais sempre usam o caminho Python.
+
 ## Arquitetura
 
 1. **Varredura em esquadro** (`core/topology.py`). No núcleo quadrado `min(W,H) × min(W,H)`, cada
@@ -111,6 +130,19 @@ Tempos de encode em uma máquina Windows com Python 3.14 e Numba 0.68 (depois da
 
 O decode leva 1 s (960×720) a 16 s (33 MP). Para comparação, a versão em Python puro levava ~200 s no 960×720.
 
+Com o backend nativo (C + AVX2, três threads: G primeiro, depois R e B em paralelo), medido na Foto (7), 44,7 MP,
+em um Intel Core Ultra 7 265:
+
+| Foto (7) | Numba | Nativo |
+| --- | ---: | ---: |
+| Encode T=0 | 68,9 s | 10,7 s |
+| Encode T=4 | 23,3 s | 5,2 s |
+| Decode T=0 | 12,5 s | 1,95 s |
+| Decode T=4 | 11,5 s | 1,37 s |
+
+Os tamanhos de `T=0` da tabela anterior foram medidos antes do preset 4 do LZMA para streams B maiores que 1 MB
+(encoder mais rápido, só altera o encoder): na Foto (7) o arquivo ficou em 33.389.937 B (+0,30%).
+
 Para fotos com `T=4`, o JPEG com perda de qualidade comparável é 3x a 6x menor, mas não garante o erro máximo por
 pixel. Este codec é near-lossless, não um codec de transformada.
 
@@ -122,4 +154,6 @@ pytest
 
 A suíte cobre roundtrip lossless (formas quadradas, retangulares e de 1 pixel de largura ou altura),
 tolerância `L∞`, curvas quadráticas, o coder aritmético, as opções `--inter` e `--ycocg`, o teto de
-`MAX_CURVE_LEN` e a igualdade byte a byte entre os caminhos Numba e Python puro.
+`MAX_CURVE_LEN` e a igualdade byte a byte entre os caminhos Numba e Python puro. Os testes de
+`test_native_parity.py` comparam o backend nativo (kernels escalares e AVX2) com o Numba: streams, arquivo
+final, decode cruzado e L∞. Eles são ignorados se a biblioteca nativa não estiver compilada.

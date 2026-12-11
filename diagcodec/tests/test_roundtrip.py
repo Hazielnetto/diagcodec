@@ -112,7 +112,7 @@ def test_jit_and_pure_python_produce_identical_bytes():
         "hashlib.sha256(encode(i,(0,0,0))[0]).hexdigest())")
     out = []
     for nojit in ("", "1"):
-        env = dict(os.environ, DGC_NO_JIT=nojit)
+        env = dict(os.environ, DGC_NO_JIT=nojit, DGC_NO_NATIVE="1")  # compara Numba x Python puro, sem o nativo
         out.append(subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
                                   text=True, check=True).stdout)
     assert out[0] == out[1]

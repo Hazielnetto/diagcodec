@@ -9,12 +9,15 @@ Canais RGB com inter-canal: ordem G, R, B (R e B usam o erro de predicao de G).
 """
 import lzma
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 from . import bitstream as bs
+from . import native_bridge as nb
 from .color import rgb_to_ycocg, ycocg_to_rgb
-from .entropy import encode_symbols, new_model, rc_init
+from .entropy import encode_symbols as _py_encode_symbols
+from .entropy import new_model, rc_init
 from .predictor import error_plane
 from .synthesizer import decode_ray, segment_ray
 from .topology import build_tables
@@ -24,6 +27,9 @@ _FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "lc": 3
 # (3 trechos) indica que pode vencer o coder aritmetico. Nao afeta o formato (byte de modo).
 _LZMA_B_MAX = 1 << 20
 _SAMPLE = 1 << 17
+# Medido na 8K (T=0): amostra com razao LZMA/coder de 0,999 virou 1,03 no stream inteiro (LZMA perdeu
+# depois de 22 s); razao 0,926 venceu no inteiro. Limiar anterior: 1,05.
+_LZMA_WIN_RATIO = 0.97
 _EMPTY = np.empty(0, dtype=np.int64)
 _EMPTY32 = np.empty(0, dtype=np.int32)
 
@@ -32,8 +38,44 @@ def _pack(data: bytes) -> bytes:
     return lzma.compress(data, format=lzma.FORMAT_RAW, filters=_FILTERS)
 
 
+# Stream B grande: preset 4 comprime ~1,6x mais rapido que 9|EXTREME e fica ~0,6% maior (medido no
+# canal G da 8K, T=0). So altera o encoder: o decoder (dicionario de 64 MiB) le qualquer dicionario menor.
+_FILTERS_B_FAST = [{"id": lzma.FILTER_LZMA2, "preset": 4, "lc": 3, "lp": 0, "pb": 0}]
+
+
+def _pack_b(data: bytes) -> bytes:
+    if len(data) <= _LZMA_B_MAX:
+        return _pack(data)
+    return lzma.compress(data, format=lzma.FORMAT_RAW, filters=_FILTERS_B_FAST)
+
+
 def _unpack(data: bytes) -> bytes:
     return lzma.decompress(data, format=lzma.FORMAT_RAW, filters=_FILTERS)
+
+
+# Backend nativo (C/AVX2): so lscan sem modo delta (inter). Saida identica byte a byte ao Numba.
+NATIVE_ENABLED = True
+_MAX_NATIVE_PIXELS = (1 << 31) - 1
+
+
+def _native_ok(inter: bool, w: int, h: int) -> bool:
+    return NATIVE_ENABLED and nb.available() and not inter and w * h < _MAX_NATIVE_PIXELS
+
+
+def encode_symbols(ctxs: bytes, us: bytes) -> bytes:
+    return nb.encode_symbols(ctxs, us) if nb.available() and NATIVE_ENABLED else _py_encode_symbols(ctxs, us)
+
+
+def _finish_channel(a_raw: bytes, body_b: bytes, body_c: bytes):
+    """Comprime os streams de um canal. Retorna (bloco_do_canal, len_A, len_B)."""
+    a_c = _pack(a_raw)
+    b_ar = encode_symbols(body_c, body_b)
+    mode, b_c = 1, b_ar
+    if len(body_b) <= _LZMA_B_MAX or _lzma_may_win(body_b, body_c):
+        b_lz = _pack_b(body_b)
+        if len(b_lz) <= len(b_ar):
+            mode, b_c = 0, b_lz
+    return b"".join((struct.pack("<IIB", len(a_c), len(b_c), mode), a_c, b_c)), len(a_c), len(b_c)
 
 
 def _lzma_may_win(body_b: bytes, body_c: bytes) -> bool:
@@ -41,7 +83,7 @@ def _lzma_may_win(body_b: bytes, body_c: bytes) -> bool:
     starts = (0, (n - _SAMPLE) // 2, n - _SAMPLE)
     sb = b"".join(body_b[s:s + _SAMPLE] for s in starts)
     sc = b"".join(body_c[s:s + _SAMPLE] for s in starts)
-    return len(_pack(sb)) < 1.05 * len(encode_symbols(sc, sb))
+    return len(_pack(sb)) < _LZMA_WIN_RATIO * len(encode_symbols(sc, sb))
 
 
 def _names(ch: int, ycocg: bool):
@@ -86,8 +128,13 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
     out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch)]
     stats = {"segments": 0, "residual_px": 0, "delta_rays": 0, "rays": 0,
              "bytes_a": 0, "bytes_b": 0, "recon": np.zeros_like(img)}
-    tb = build_tables(w, h)
     names = _names(ch, ycocg)
+    if _native_ok(inter, w, h):
+        _encode_native(img, tol, degree, interch, names, out, stats, progress)
+        if ycocg:
+            stats["recon"] = ycocg_to_rgb(stats["recon"])
+        return b"".join(out), stats
+    tb = build_tables(w, h)
     step = max(1, tb.n_items // 100)
     eg = _EMPTY
     for c in _channel_order(ch, interch):
@@ -127,22 +174,98 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
             stats["residual_px"] += nres
         _tick(progress, "encode", names[c], tb.n_items, tb.n_items, step)
         a = np.packbits(np.array(flags, dtype=np.uint8)).tobytes() if inter else b""
-        a_c = _pack(a + b"".join(body_a))
-        b_ar = encode_symbols(bytes(body_c), bytes(body_b))
-        mode, b_c = 1, b_ar
-        if len(body_b) <= _LZMA_B_MAX or _lzma_may_win(bytes(body_b), bytes(body_c)):
-            b_lz = _pack(bytes(body_b))
-            if len(b_lz) <= len(b_ar):
-                mode, b_c = 0, b_lz
-        out += [struct.pack("<IIB", len(a_c), len(b_c), mode), a_c, b_c]
-        stats["bytes_a"] += len(a_c)
-        stats["bytes_b"] += len(b_c)
+        blob, len_a, len_b = _finish_channel(a + b"".join(body_a), bytes(body_b), bytes(body_c))
+        out.append(blob)
+        stats["bytes_a"] += len_a
+        stats["bytes_b"] += len_b
         stats["recon"][:, :, c] = recon.reshape(h, w)
         if interch and c == 1:
             eg = _error_plane(recon, tb)
     if ycocg:
         stats["recon"] = ycocg_to_rgb(stats["recon"])
     return b"".join(out), stats
+
+
+def _encode_native(img, tol, degree, interch, names, out, stats, progress):
+    """Backend nativo: G primeiro; depois R e B em paralelo (o LZMA/coder de G roda junto)."""
+    ch = img.shape[2]
+    order = _channel_order(ch, interch)
+    nb.active_kernels()  # inicializa dispatch e tabelas antes de criar threads
+    planes = {c: np.ascontiguousarray(img[:, :, c], dtype=np.uint8) for c in order}
+
+    def stage(c, eg, want_eg=False):
+        r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg)
+        a, rb, rc_, recon, (npk, rays) = r[:5]
+        return (c, a, rb, rc_, recon, npk, rays), (r[5] if want_eg else None)
+
+    def finish(st):
+        c, a, rb, rc_, recon, npk, rays = st
+        blob, len_a, len_b = _finish_channel(a, rb, rc_)
+        return c, blob, len_a, len_b, recon, npk, rays, len(rb)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        if interch:
+            g, eg = stage(order[0], None, want_eg=True)  # eg sai da mesma passada do canal G
+            futs = [ex.submit(finish, g)]
+            futs += [ex.submit(lambda c=c: finish(stage(c, eg)[0])) for c in order[1:]]
+        else:
+            futs = [ex.submit(lambda c=c: finish(stage(c, None)[0])) for c in order]
+        results = [f.result() for f in futs]
+    for c, blob, len_a, len_b, recon, npk, rays, nres in results:
+        out.append(blob)
+        stats["bytes_a"] += len_a
+        stats["bytes_b"] += len_b
+        stats["segments"] += npk
+        stats["rays"] += rays
+        stats["residual_px"] += nres
+        stats["recon"][:, :, c] = recon
+        if progress is not None:
+            progress("encode", names[c], 1, 1)
+
+
+def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
+    """Backend nativo: desempacota os canais em paralelo; G primeiro, depois R e B em paralelo."""
+    order = _channel_order(ch, interch)
+    names = _names(ch, ycocg)
+    nb.active_kernels()
+    parts = {}
+    for c in order:
+        la, lb, mode = struct.unpack_from("<IIB", data, pos)
+        pos += 9
+        parts[c] = (mode, data[pos:pos + la], data[pos + la:pos + la + lb])
+        pos += la + lb
+
+    def prep(c):
+        mode, a_c, b_raw = parts[c]
+        return mode, _unpack(a_c), (b_raw if mode == 1 else _unpack(b_raw))
+
+    def dec(c, eg):
+        mode, a, b = prep(c)
+        return nb.decode_channel(a, mode, b, w, h, tol[c], eg)
+
+    img = np.zeros((h, w, ch), dtype=np.uint8)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        if interch:
+            pre = {c: ex.submit(prep, c) for c in order[1:]}  # LZMA de R e B enquanto G decodifica
+            mode_g, a_g, b_g = prep(order[0])
+            rec_g, eg = nb.decode_channel(a_g, mode_g, b_g, w, h, tol[order[0]], None, with_eg=True)
+
+            def dec_rest(c):
+                mode, a, b = pre[c].result()
+                return nb.decode_channel(a, mode, b, w, h, tol[c], eg)
+
+            futs = {c: ex.submit(dec_rest, c) for c in order[1:]}
+            planes = {order[0]: rec_g, **{c: f.result() for c, f in futs.items()}}
+        else:
+            futs = {c: ex.submit(dec, c, None) for c in order}
+            planes = {c: f.result() for c, f in futs.items()}
+    for c in order:
+        img[:, :, c] = planes[c]
+        if progress is not None:
+            progress("decode", names[c], 1, 1)
+    if ycocg:
+        img = ycocg_to_rgb(img)
+    return img[:, :, 0] if ch == 1 else img
 
 
 def _size(res) -> int:
@@ -158,6 +281,8 @@ def _size(res) -> int:
 
 def decode(data: bytes, progress=None) -> np.ndarray:
     w, h, ch, ycocg, inter, interch, tol, pos = bs.unpack_header(data)
+    if _native_ok(inter, w, h):
+        return _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress)
     img = np.zeros((h, w, ch), dtype=np.uint8)
     tb = build_tables(w, h)
     nbytes = (tb.n_flags + 7) // 8 if inter else 0

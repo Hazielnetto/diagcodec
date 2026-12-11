@@ -19,7 +19,7 @@ def pack_header(width, height, channels, tol, ycocg=False, inter=False, interch=
 def unpack_header(buf: bytes):
     magic, w, h, ch, t0, t1, t2 = HEADER.unpack_from(buf, 0)
     if magic != MAGIC:
-        raise ValueError("Arquivo .dgc invalido (magic bytes)")
+        raise ValueError("Arquivo .digc invalido (magic bytes)")
     return (w, h, ch & 0x1F, bool(ch & COLOR_FLAG), bool(ch & INTER_FLAG),
             bool(ch & INTERCH_FLAG), (t0, t1, t2), HEADER.size)
 

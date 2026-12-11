@@ -22,12 +22,17 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# Compilador C para o backend nativo (python -m diagcodec.native.build); opcional se houver cl/gcc/clang.
+build = ["ziglang"]
 
 [project.scripts]
 diagcodec = "diagcodec.cli:main"
 
 [tool.setuptools]
-packages = ["diagcodec", "diagcodec.core", "diagcodec.metrics", "diagcodec.tests"]
+packages = ["diagcodec", "diagcodec.core", "diagcodec.metrics", "diagcodec.native", "diagcodec.tests"]
+
+[tool.setuptools.package-data]
+"diagcodec.native" = ["include/*.h", "src/*.c", "src/*.h"]
 
 [tool.pytest.ini_options]
 testpaths = ["diagcodec/tests"]
