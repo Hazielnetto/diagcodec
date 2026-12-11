@@ -76,6 +76,7 @@ typedef struct {
     int type; /* 0 horizontal do esquadro, 1 vertical, 2 faixa residual W>H, 3 faixa residual H>W */
     int W, H, s, k;
     int64_t n, nb, prev;
+    int ptype; /* tipo original do raio (so para os contadores de profile) */
 } dc_ray_t;
 
 typedef struct {
@@ -444,7 +445,7 @@ static void enc_load(enc_t *E, const dc_ray_t *R, int64_t c0, int64_t *cnt, doub
         E->cum[t + 1] = (E->cum[t] + 2.0) + E->lg[i64abs(eq)];
         p = v;
     }
-    PROF_ADD(10 + R->type);
+    PROF_ADD(10 + R->ptype);
 }
 
 static void enc_ray(enc_t *E, const dc_ray_t *R) {
@@ -540,20 +541,104 @@ static void enc_ray(enc_t *E, const dc_ray_t *R) {
         }
     }
     close_run(E, &run);
-    PROF_ADD(R->type); PROF_PIX(R->type, n);
+    PROF_ADD(R->ptype); PROF_PIX(R->ptype, n);
+}
+
+/* ---------- variante VT: raios verticais em espaco transposto (DC_FLAG_VT) ----------
+ * O raio vertical k da imagem e o raio horizontal k da imagem transposta (mesmos vizinhos A, AP, AN, mesma
+ * ordem de operacoes), entao roda sobre buffers s x s contiguos em vez de saltar W bytes por pixel.
+ * Os raios horizontais e verticais so dependem das ancoras, logo a saida e byte a byte a mesma. */
+#define TILE 32
+
+typedef struct {
+    int s;
+    uint8_t *origT, *reconT;
+    int16_t *egT, *egoutT;
+} vt_t;
+
+static void tr_u8(const uint8_t *src, int64_t sstride, int s, uint8_t *dst) { /* dst[c*s + r] = src[r*sstride + c] */
+    for (int r0 = 0; r0 < s; r0 += TILE)
+        for (int c0 = 0; c0 < s; c0 += TILE) {
+            int r1 = r0 + TILE < s ? r0 + TILE : s, c1 = c0 + TILE < s ? c0 + TILE : s;
+            for (int r = r0; r < r1; r++)
+                for (int c = c0; c < c1; c++) dst[(int64_t)c * s + r] = src[(int64_t)r * sstride + c];
+        }
+}
+
+static void tr_i16(const int16_t *src, int64_t sstride, int s, int16_t *dst) {
+    for (int r0 = 0; r0 < s; r0 += TILE)
+        for (int c0 = 0; c0 < s; c0 += TILE) {
+            int r1 = r0 + TILE < s ? r0 + TILE : s, c1 = c0 + TILE < s ? c0 + TILE : s;
+            for (int r = r0; r < r1; r++)
+                for (int c = c0; c < c1; c++) dst[(int64_t)c * s + r] = src[(int64_t)r * sstride + c];
+        }
+}
+
+/* copia de volta so o triangulo r > c (onde rodam os raios verticais): dst[r*dstride + c] = srcT[c*s + r] */
+static void untr_tri_u8(const uint8_t *srcT, int s, uint8_t *dst, int64_t dstride) {
+    for (int r0 = 0; r0 < s; r0 += TILE)
+        for (int c0 = 0; c0 <= r0; c0 += TILE) {
+            int r1 = r0 + TILE < s ? r0 + TILE : s, c1 = c0 + TILE < s ? c0 + TILE : s;
+            for (int r = r0; r < r1; r++)
+                for (int c = c0; c < c1 && c < r; c++) dst[(int64_t)r * dstride + c] = srcT[(int64_t)c * s + r];
+        }
+}
+
+static void untr_tri_i16(const int16_t *srcT, int s, int16_t *dst, int64_t dstride) {
+    for (int r0 = 0; r0 < s; r0 += TILE)
+        for (int c0 = 0; c0 <= r0; c0 += TILE) {
+            int r1 = r0 + TILE < s ? r0 + TILE : s, c1 = c0 + TILE < s ? c0 + TILE : s;
+            for (int r = r0; r < r1; r++)
+                for (int c = c0; c < c1 && c < r; c++) dst[(int64_t)r * dstride + c] = srcT[(int64_t)c * s + r];
+        }
+}
+
+static void vt_free(vt_t *v) {
+    free(v->origT); free(v->reconT); free(v->egT); free(v->egoutT);
+    memset(v, 0, sizeof *v);
+}
+
+/* orig == NULL no decoder (nao precisa de origT). Retorna 0 ou -3. */
+static int vt_alloc(vt_t *v, int s, const uint8_t *orig, int64_t W, const int16_t *eg, int want_egout) {
+    const size_t n = (size_t)s * (size_t)s;
+    memset(v, 0, sizeof *v);
+    v->s = s;
+    v->reconT = (uint8_t *)calloc(n, 1);
+    if (orig) v->origT = (uint8_t *)malloc(n);
+    if (eg) v->egT = (int16_t *)malloc(n * sizeof(int16_t));
+    if (want_egout) v->egoutT = (int16_t *)calloc(n, sizeof(int16_t));
+    if (!v->reconT || (orig && !v->origT) || (eg && !v->egT) || (want_egout && !v->egoutT)) {
+        vt_free(v);
+        return -3;
+    }
+    if (orig) tr_u8(orig, W, s, v->origT);
+    if (eg) tr_i16(eg, W, s, v->egT);
+    return 0;
+}
+
+/* raio vertical k como raio horizontal k da imagem s x s transposta */
+static dc_ray_t vt_ray(const dc_ray_t *R, int s) {
+    dc_ray_t r = *R;
+    r.type = 0; r.W = s; r.H = s; r.prev = (int64_t)R->k * s + R->k;
+    return r;
 }
 
 /* counts[0]=bytes de A, [1]=residuos (B), [2]=pacotes, [3]=raios. Retorna 0, ou <0 em erro. */
 DC_API int dc_encode_channel(const uint8_t *orig, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
                              int32_t degree, const int16_t *eg, const double *log2tab,
                              uint8_t *a_out, int64_t a_cap, uint8_t *res_out, uint8_t *ctx_out,
-                             int64_t *counts, int16_t *eg_out) {
+                             int64_t *counts, int16_t *eg_out, int32_t flags) {
     if (W < 1 || H < 1 || tol < 0 || tol > 255 || degree < 0 || degree > 2) return -4;
     kernels_ensure();
     enc_t *E = (enc_t *)calloc(1, sizeof(enc_t));
     if (!E) return -3;
     E->orig = orig; E->recon = recon; E->tol = tol; E->degree = degree; E->eg = eg; E->egout = eg_out; E->lg = log2tab;
     E->a_out = a_out; E->a_cap = a_cap; E->res = res_out; E->ctxo = ctx_out;
+    const int s = W < H ? W : H;
+    vt_t V;
+    const int use_vt = (flags & DC_FLAG_VT) && s >= 2;
+    memset(&V, 0, sizeof V);
+    if (use_vt && vt_alloc(&V, s, orig, W, eg, eg_out != NULL)) { free(E); return -3; }
     dc_topo_t T;
     dc_ray_t R;
     int64_t px;
@@ -562,11 +647,27 @@ DC_API int dc_encode_channel(const uint8_t *orig, uint8_t *recon, int32_t W, int
     while ((kind = topo_next(&T, &R, &px)) != 0) {
         if (kind == 1) {
             recon[px] = orig[px];
+            if (use_vt) V.reconT[(int64_t)T.k * s + T.k] = orig[px];
             a_put(E, orig[px]);
+        } else if (use_vt && R.type == 1) {
+            dc_ray_t Rt = vt_ray(&R, s);
+            Rt.ptype = 1;
+            const uint8_t *so = E->orig; uint8_t *sr = E->recon; const int16_t *se = E->eg; int16_t *sg = E->egout;
+            E->orig = V.origT; E->recon = V.reconT; E->eg = V.egT; E->egout = V.egoutT;
+            enc_ray(E, &Rt);
+            E->orig = so; E->recon = sr; E->eg = se; E->egout = sg;
         } else {
+            R.ptype = R.type;
+            if (use_vt && R.type == 3) /* prev da faixa H>W = fim do raio vertical 0, que vive em reconT */
+                recon[R.prev] = V.reconT[(R.prev % W) * (int64_t)s + R.prev / W];
             enc_ray(E, &R);
         }
         if (E->err) break;
+    }
+    if (use_vt) {
+        untr_tri_u8(V.reconT, s, recon, W);
+        if (eg_out) untr_tri_i16(V.egoutT, s, eg_out, W);
+        vt_free(&V);
     }
     int err = E->err;
     counts[0] = E->a_len; counts[1] = E->nres; counts[2] = E->segs; counts[3] = E->rays;
@@ -583,12 +684,17 @@ typedef struct {
 /* mode 0: b = residuos zigzag crus; mode 1: coder aritmetico. Retorna 0 ou <0 (fluxo invalido). */
 DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, const uint8_t *b,
                              int64_t b_len, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
-                             const int16_t *eg, int16_t *eg_out) {
+                             const int16_t *eg, int16_t *eg_out, int32_t flags) {
     if (W < 1 || H < 1 || tol < 0 || tol > 255 || (mode != 0 && mode != 1)) return -4;
     chunk_t *C = (chunk_t *)malloc(sizeof(chunk_t));
     dc_model_t *M = (dc_model_t *)malloc(sizeof(dc_model_t));
     if (!C || !M) { free(C); free(M); return -3; }
     dc_model_init(M);
+    const int s = W < H ? W : H;
+    vt_t V;
+    const int use_vt = (flags & DC_FLAG_VT) && s >= 2;
+    memset(&V, 0, sizeof V);
+    if (use_vt && vt_alloc(&V, s, NULL, W, eg, eg_out != NULL)) { free(C); free(M); return -3; }
     dc_dec_t D;
     if (mode == 1) dc_dec_init(&D, b, b_len);
     int64_t ap = 0, bp = 0;
@@ -602,10 +708,17 @@ DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, cons
         if (kind == 1) {
             if (ap >= a_len) { rc = -1; break; }
             recon[px] = a[ap++];
+            if (use_vt) V.reconT[(int64_t)T.k * s + T.k] = recon[px];
             continue;
         }
-        const int64_t n = R.n;
-        int64_t y0 = recon[R.prev], done = 0, c0 = 0, cnt = 0;
+        dc_ray_t Rv = (use_vt && R.type == 1) ? vt_ray(&R, s) : R;
+        if (use_vt && R.type == 3) /* prev da faixa H>W = fim do raio vertical 0, que vive em reconT */
+            recon[R.prev] = V.reconT[(R.prev % W) * (int64_t)s + R.prev / W];
+        uint8_t *rec = (use_vt && R.type == 1) ? V.reconT : recon;
+        const int16_t *egp = (use_vt && R.type == 1) ? V.egT : eg;
+        int16_t *ego = (use_vt && R.type == 1) ? V.egoutT : eg_out;
+        const int64_t n = Rv.n;
+        int64_t y0 = rec[Rv.prev], done = 0, c0 = 0, cnt = 0;
         while (done < n) {
             if (ap >= a_len) { rc = -1; break; }
             int64_t first = a[ap++];
@@ -636,19 +749,19 @@ DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, cons
                 if (cnt == 0 || i < c0 || i >= c0 + cnt) {
                     c0 = i;
                     cnt = i64min(n - i, CHK_SIZE);
-                    ray_fill(&R, c0, cnt, C->cur, C->ai, C->api, C->ani, C->has);
+                    ray_fill(&Rv, c0, cnt, C->cur, C->ai, C->api, C->ani, C->has);
                 }
                 int64_t o = i - c0;
                 if (pk == K_LIT) {
                     int64_t p = y0;
                     int ctx = 0;
                     if (C->has[o]) {
-                        int64_t pa = recon[C->ai[o]], pap = recon[C->api[o]], pan = recon[C->ani[o]];
+                        int64_t pa = rec[C->ai[o]], pap = rec[C->api[o]], pan = rec[C->ani[o]];
                         ctx = ctx_of_grad(i64abs(p - pap) + i64abs(pa - pap) + i64abs(pa - pan));
                         p = pred2d(p, pa, pap, pan);
                     }
                     const int64_t p2d = p;
-                    if (eg) p = clip64(p + eg[C->cur[o]], 0, 255);
+                    if (egp) p = clip64(p + egp[C->cur[o]], 0, 255);
                     int64_t u;
                     if (mode == 1) {
                         u = dc_dec_symbol(&D, M, ctx);
@@ -658,16 +771,16 @@ DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, cons
                     }
                     int64_t eq = unzigzag(u);
                     y0 = tol == 0 ? ((p + eq) & 255) : clip64(p + eq * (2 * tol + 1), 0, 255);
-                    recon[C->cur[o]] = (uint8_t)y0;
-                    if (eg_out) eg_out[C->cur[o]] = (int16_t)(y0 - p2d);
+                    rec[C->cur[o]] = (uint8_t)y0;
+                    if (ego) ego[C->cur[o]] = (int16_t)(y0 - p2d);
                     pv = y0;
                 } else {
                     int64_t v = pred_at(yb, aq, bq, j + 1, 0);
-                    recon[C->cur[o]] = (uint8_t)v;
-                    if (eg_out) {
+                    rec[C->cur[o]] = (uint8_t)v;
+                    if (ego) {
                         int64_t pr = pv;
-                        if (C->has[o]) pr = pred2d(pv, recon[C->ai[o]], recon[C->api[o]], recon[C->ani[o]]);
-                        eg_out[C->cur[o]] = (int16_t)(v - pr);
+                        if (C->has[o]) pr = pred2d(pv, rec[C->ai[o]], rec[C->api[o]], rec[C->ani[o]]);
+                        ego[C->cur[o]] = (int16_t)(v - pr);
                     }
                     pv = v;
                 }
@@ -676,6 +789,13 @@ DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, cons
             if (pk != K_LIT) y0 = pred_at(yb, aq, bq, length, 0);
             done += length;
         }
+    }
+    if (use_vt) {
+        if (rc == 0) {
+            untr_tri_u8(V.reconT, s, recon, W);
+            if (eg_out) untr_tri_i16(V.egoutT, s, eg_out, W);
+        }
+        vt_free(&V);
     }
     free(C);
     free(M);

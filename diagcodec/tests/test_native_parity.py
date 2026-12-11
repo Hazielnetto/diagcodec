@@ -217,3 +217,53 @@ def test_stream_b_grande_usa_preset_rapido_e_decodifica():
     assert codec._unpack(codec._pack_b(data)) == data
     small = data[:5000]
     assert codec._pack_b(small) == codec._pack(small)  # fluxos pequenos mantem o preset anterior
+
+# ----------------------- variante VT (raios verticais transpostos) -----------------------
+# Politica do repositorio: a variante convive com o padrao e precisa dar saida identica byte a byte.
+_VT_SHAPES = [(1, 1), (2, 2), (1, 9), (9, 1), (5, 5), (7, 7), (33, 33), (20, 37), (37, 20), (64, 64),
+              (31, 63), (63, 31), (40, 2000), (1500, 60)]
+
+
+@pytest.mark.parametrize("shape", _VT_SHAPES, ids=[f"{h}x{w}" for h, w in _VT_SHAPES])
+@pytest.mark.parametrize("tol,degree", [(0, 2), (0, 0), (1, 1), (4, 2), (17, 2)])
+def test_vt_identico_ao_padrao(shape, tol, degree):
+    h, w = shape
+    plane = _image(h, w, h * 17 + w)
+    base = nb.encode_channel(plane, tol, degree, with_eg=True, vt=False)
+    vt = nb.encode_channel(plane, tol, degree, with_eg=True, vt=True)
+    assert base[0] == vt[0] and base[1] == vt[1] and base[2] == vt[2]
+    assert np.array_equal(base[3], vt[3]) and base[4] == vt[4]
+    assert np.array_equal(base[5], vt[5])  # eg fundido
+    a, b, c, rec = base[:4]
+    stream = encode_symbols(c, b)
+    for dvt in (False, True):
+        assert np.array_equal(nb.decode_channel(a, 0, b, w, h, tol, vt=dvt), rec)
+        out, eg = nb.decode_channel(a, 1, stream, w, h, tol, with_eg=True, vt=dvt)
+        assert np.array_equal(out, rec) and np.array_equal(eg, base[5])
+
+
+@pytest.mark.parametrize("shape", [(20, 37), (37, 20), (40, 2000), (1500, 60), (33, 33)])
+@pytest.mark.parametrize("tol", [0, 4])
+def test_vt_com_erro_intercanal(shape, tol):
+    h, w = shape
+    g = _image(h, w, 5)
+    eg = nb.encode_channel(g, tol, 2, with_eg=True, vt=False)[5]
+    plane = np.clip(g.astype(int) + 7 + _image(h, w, 9).astype(int) // 40, 0, 255).astype(np.uint8)
+    base = nb.encode_channel(plane, tol, 2, eg, vt=False)
+    vt = nb.encode_channel(plane, tol, 2, eg, vt=True)
+    assert base[:3] == vt[:3] and np.array_equal(base[3], vt[3])
+    stream = encode_symbols(base[2], base[1])
+    assert np.array_equal(nb.decode_channel(base[0], 1, stream, w, h, tol, eg, vt=True), base[3])
+
+
+@pytest.mark.parametrize("name,make,tol,kw", _CASES[:6], ids=[c[0] for c in _CASES[:6]])
+def test_vt_codec_arquivo_identico(monkeypatch, name, make, tol, kw):
+    from diagcodec.core import codec
+
+    img = make()
+    monkeypatch.delenv("DGC_NATIVE_VT", raising=False)
+    base, _ = codec.encode(img, tol, **kw)
+    monkeypatch.setenv("DGC_NATIVE_VT", "1")
+    var, _ = codec.encode(img, tol, **kw)
+    assert base == var
+    assert np.array_equal(codec.decode(var), codec.decode(base))

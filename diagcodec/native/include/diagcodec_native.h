@@ -4,7 +4,10 @@
 
 #include <stdint.h>
 
-#define DC_ABI_VERSION 2
+#define DC_ABI_VERSION 3
+
+/* flags de dc_encode_channel / dc_decode_channel */
+#define DC_FLAG_VT 1 /* variante: raios verticais em espaco transposto (saida identica ao padrao) */
 
 #if defined(_WIN32)
 #define DC_API __declspec(dllexport)
@@ -32,10 +35,10 @@ DC_API int64_t dc_range_decode(const uint8_t *data, int64_t len, const uint8_t *
 DC_API int dc_encode_channel(const uint8_t *orig, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
                              int32_t degree, const int16_t *eg, const double *log2tab,
                              uint8_t *a_out, int64_t a_cap, uint8_t *res_out, uint8_t *ctx_out,
-                             int64_t *counts, int16_t *eg_out);
+                             int64_t *counts, int16_t *eg_out, int32_t flags);
 DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, const uint8_t *b,
                              int64_t b_len, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
-                             const int16_t *eg, int16_t *eg_out);
+                             const int16_t *eg, int16_t *eg_out, int32_t flags);
 /* eg = recon - P2D(recon); `eg` chega zerado (ancoras ficam em 0). */
 DC_API int dc_error_plane(const uint8_t *recon, int32_t W, int32_t H, int16_t *eg);
 

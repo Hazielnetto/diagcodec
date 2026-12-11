@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 _LIB_DIR = Path(__file__).resolve().parent.parent / "native" / "lib"
 _NAME = ("diagcodec_native.dll" if os.name == "nt" else "libdiagcodec_native.so")
 
@@ -32,10 +32,10 @@ def _load():
         vp = ctypes.c_void_p
         lib.dc_encode_channel.restype = ctypes.c_int
         lib.dc_encode_channel.argtypes = [vp, vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-                                          ctypes.c_int32, vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp]
+                                          ctypes.c_int32, vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp, ctypes.c_int32]
         lib.dc_decode_channel.restype = ctypes.c_int
         lib.dc_decode_channel.argtypes = [vp, ctypes.c_int64, ctypes.c_int32, vp, ctypes.c_int64,
-                                          vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, vp, vp]
+                                          vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, vp, vp, ctypes.c_int32]
         lib.dc_active_kernels.restype = ctypes.c_int
         lib.dc_force_kernels.restype = ctypes.c_int
         lib.dc_force_kernels.argtypes = [ctypes.c_int]
@@ -87,7 +87,12 @@ def _vp(a):
     return None if a is None else a.ctypes.data
 
 
-def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: bool = False):
+def vt_default() -> bool:
+    """Variante VT (raios verticais transpostos): DGC_NATIVE_VT=1. Padrao: desligada."""
+    return os.environ.get("DGC_NATIVE_VT") == "1"
+
+
+def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: bool = False, vt=None):
     """plane: uint8 (H, W). eg: int16 (H, W) do canal G ou None. Sem modo delta.
     Retorna (stream_a, resid, ctxs, recon (H, W) uint8, (n_pacotes, n_raios)); com with_eg=True,
     acrescenta o plano de erro de predicao int16 (igual a error_plane(recon)), calculado na mesma passada."""
@@ -103,7 +108,8 @@ def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: b
     if eg is not None:
         eg = np.ascontiguousarray(eg, dtype=np.int16)
     rc = lib.dc_encode_channel(_vp(orig), _vp(recon), w, h, tol, degree, _vp(eg), _vp(_LOG2),
-                               _vp(a_out), len(a_out), _vp(res), _vp(ctx), _vp(counts), _vp(eg_out))
+                               _vp(a_out), len(a_out), _vp(res), _vp(ctx), _vp(counts), _vp(eg_out),
+                               1 if (vt_default() if vt is None else vt) else 0)
     if rc != 0:
         raise ValueError(f"dc_encode_channel falhou ({rc})")
     ret = (a_out[:counts[0]].tobytes(), res[:counts[1]].tobytes(), ctx[:counts[1]].tobytes(),
@@ -111,7 +117,8 @@ def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: b
     return ret + (eg_out.reshape(h, w),) if with_eg else ret
 
 
-def decode_channel(a: bytes, mode: int, b: bytes, w: int, h: int, tol: int, eg=None, with_eg: bool = False):
+def decode_channel(a: bytes, mode: int, b: bytes, w: int, h: int, tol: int, eg=None, with_eg: bool = False,
+                   vt=None):
     """Inverso de encode_channel. mode 0: b = residuos crus; mode 1: range coder.
     Com with_eg=True retorna (recon, plano de erro de predicao)."""
     ab = np.frombuffer(a, dtype=np.uint8)
@@ -121,7 +128,7 @@ def decode_channel(a: bytes, mode: int, b: bytes, w: int, h: int, tol: int, eg=N
     if eg is not None:
         eg = np.ascontiguousarray(eg, dtype=np.int16)
     rc = lib.dc_decode_channel(_vp(ab), len(ab), mode, _vp(bb), len(bb), _vp(recon), w, h, tol, _vp(eg),
-                               _vp(eg_out))
+                               _vp(eg_out), 1 if (vt_default() if vt is None else vt) else 0)
     if rc != 0:
         raise ValueError(f"dc_decode_channel falhou ({rc})")
     if with_eg:
