@@ -1,4 +1,4 @@
-"""Encode/decode de planos (H, W, C) uint8 <-> bytes .dgc.
+"""Encode/decode de planos (H, W, C) uint8 <-> bytes .digc.
 
 Por canal, dois streams:
   A (LZMA2 raw): [bitmap de modo delta, se habilitado] + ancoras + pacotes de formulas/corridas

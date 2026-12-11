@@ -1,4 +1,4 @@
-"""Serializacao binaria do formato .dgc (little-endian)."""
+"""Serializacao binaria do formato .digc (little-endian)."""
 import struct
 
 MAGIC = b"DGC1"

@@ -5,7 +5,7 @@ Codec de imagem 8 bits (grayscale `L` ou `RGB`) no domínio espacial, com dois m
 - **Lossless** (`T = 0`): reconstrução bit-exata.
 - **Near-lossless** (`T > 0`): erro máximo por pixel e por canal estritamente `L∞ ≤ T`.
 
-Formato de saída: `.dgc` (magic `DGC1`).
+Formato de saída: `.digc` (magic `DGC1`).
 
 ## Instalação
 
@@ -84,17 +84,17 @@ seguido, por canal (ordem G, R, B no modo inter-canal), de `len(A) u32, len(B) u
 
 ```bash
 # Lossless estrito (T = 0)
-diagcodec encode entrada.png saida.dgc --tolerance 0
+diagcodec encode entrada.png saida.digc --tolerance 0
 
 # Near-lossless, erro máximo 4 por pixel, curvas até grau 2, com relatório
-diagcodec encode entrada.png saida.dgc --tolerance 4 --degree 2 --stats
+diagcodec encode entrada.png saida.digc --tolerance 4 --degree 2 --stats
 
 # RGB via YCoCg-R (sem garantia L∞ em RGB), sem predição inter-canal
-diagcodec encode entrada.png saida.dgc --tolerance 4 --ycocg
-diagcodec encode entrada.png saida.dgc --tolerance 0 --no-interch
+diagcodec encode entrada.png saida.digc --tolerance 4 --ycocg
+diagcodec encode entrada.png saida.digc --tolerance 0 --no-interch
 
 # Decodificação
-diagcodec decode saida.dgc reconstruida.png
+diagcodec decode saida.digc reconstruida.png
 ```
 
 Entradas aceitas: 8 bits por canal, modos `L` e `RGB`. Outros modos (`RGBA`, `P`, `CMYK`, 16 bits) são
@@ -107,7 +107,7 @@ Tamanhos em bytes. PNG da Lena e do 960×720: `optimize=True`. PNG das imagens g
 `T=4` usa o padrão (RGB direto, inter-canal ligado); todos os resultados com `T=0` foram verificados bit a
 bit, e com `T=4` o erro máximo medido foi 4.
 
-| Imagem | Resolução | PNG | `.dgc` T=0 | T=0 / PNG | `.dgc` T=4 | PSNR (T=4) |
+| Imagem | Resolução | PNG | `.digc` T=0 | T=0 / PNG | `.digc` T=4 | PSNR (T=4) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Lena (cinza) | 512×512 | 150.733 | 143.744 | 0,95 | 53.254 | 40,3 dB |
 | Foto reduzida | 960×720 | 1.189.275 | 1.055.103 | 0,89 | 419.222 | 40,7 dB |
