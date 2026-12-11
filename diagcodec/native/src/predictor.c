@@ -374,6 +374,8 @@ typedef struct {
     const uint8_t *orig;
     uint8_t *recon;
     int tol, degree;
+    int ctol;     /* tolerancia das formulas (variante --exp-curve-tol; padrao = tol) */
+    int64_t blim; /* |erro medio| maximo de uma formula (variante --exp-curve-bias; <0 = desligado) */
     const int16_t *eg;
     int16_t *egout; /* opcional: erro de predicao 2D deste canal (para R e B) */
     const double *lg; /* lg[m] = log2(1 + m), m = 0..255 (tabela do chamador) */
@@ -448,10 +450,19 @@ static void enc_load(enc_t *E, const dc_ray_t *R, int64_t c0, int64_t *cnt, doub
     PROF_ADD(10 + R->ptype);
 }
 
+/* variante --exp-curve-bias: rejeita formula cujo erro medio no segmento passa de blim (soma inteira exata) */
+static inline int bias_ok(const uint8_t *t, int64_t len, int64_t y0, int64_t a, int64_t b, int64_t blim) {
+    if (blim < 0) return 1;
+    int64_t acc = 0;
+    for (int64_t j = 0; j < len; j++) acc += (int64_t)t[j] - pred_at(y0, a, b, j + 1, 0);
+    return i64abs(acc) <= blim * len;
+}
+
 static void enc_ray(enc_t *E, const dc_ray_t *R) {
     const int64_t n = R->n;
     PROF_T0();
-    const int tol = E->tol, degree = E->degree;
+    const int tol = E->tol, degree = E->degree, ctol = E->ctol;
+    const int64_t blim = E->blim;
     int64_t y0 = E->recon[R->prev];
     int64_t c0 = 0, cnt = 0, run = 0, i = 0;
     enc_load(E, R, 0, &cnt, 0.0, y0);
@@ -471,24 +482,24 @@ static void enc_ray(enc_t *E, const dc_ray_t *R) {
         int64_t best_len = 0, best_a = 0, best_b = 0;
         int best_kind = 0;
 
-        int64_t lc = count_const(t, rest, y0, tol);
+        int64_t lc = count_const(t, rest, y0, ctol);
         if (lc > 0) {
             double sav = saving(cum, 0, lc, K_CONST);
-            if (sav > 0 && sav > best_sav) { best_sav = sav; best_len = lc; best_kind = K_CONST; best_a = 0; best_b = 0; }
+            if (sav > 0 && sav > best_sav && bias_ok(t, lc, y0, 0, 0, blim)) { best_sav = sav; best_len = lc; best_kind = K_CONST; best_a = 0; best_b = 0; }
         }
         if (degree >= 1) {
             int64_t a, ll;
-            ll = fit_linear_int(t, rest, y0, tol, &a);
+            ll = fit_linear_int(t, rest, y0, ctol, &a);
             if (ll > 0) {
                 double sav = saving(cum, 0, ll, K_LIN);
-                if (sav > 0 && sav > best_sav) { best_sav = sav; best_len = ll; best_kind = K_LIN; best_a = a; best_b = 0; }
+                if (sav > 0 && sav > best_sav && bias_ok(t, ll, y0, a, 0, blim)) { best_sav = sav; best_len = ll; best_kind = K_LIN; best_a = a; best_b = 0; }
             }
             for (int deg = 1; deg <= degree; deg++) {
                 int64_t b;
-                if (fit_poly(t, rest, y0, tol, deg, &a, &b, &ll)) {
+                if (fit_poly(t, rest, y0, ctol, deg, &a, &b, &ll)) {
                     int kd = deg == 1 ? K_LIN : K_QUAD;
                     double sav = saving(cum, 0, ll, kd);
-                    if (sav > 0 && sav > best_sav) { best_sav = sav; best_len = ll; best_kind = kd; best_a = a; best_b = b; }
+                    if (sav > 0 && sav > best_sav && bias_ok(t, ll, y0, a, b, blim)) { best_sav = sav; best_len = ll; best_kind = kd; best_a = a; best_b = b; }
                 }
             }
         }
@@ -627,12 +638,15 @@ static dc_ray_t vt_ray(const dc_ray_t *R, int s) {
 DC_API int dc_encode_channel(const uint8_t *orig, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
                              int32_t degree, const int16_t *eg, const double *log2tab,
                              uint8_t *a_out, int64_t a_cap, uint8_t *res_out, uint8_t *ctx_out,
-                             int64_t *counts, int16_t *eg_out, int32_t flags) {
+                             int64_t *counts, int16_t *eg_out, int32_t flags, int32_t curve_tol,
+                             int32_t curve_bias) {
     if (W < 1 || H < 1 || tol < 0 || tol > 255 || degree < 0 || degree > 2) return -4;
+    if (curve_tol > 255) return -4;
     kernels_ensure();
     enc_t *E = (enc_t *)calloc(1, sizeof(enc_t));
     if (!E) return -3;
-    E->orig = orig; E->recon = recon; E->tol = tol; E->degree = degree; E->eg = eg; E->egout = eg_out; E->lg = log2tab;
+    E->orig = orig; E->recon = recon; E->tol = tol; E->degree = degree;
+    E->ctol = curve_tol < 0 ? tol : curve_tol; E->blim = curve_bias; E->eg = eg; E->egout = eg_out; E->lg = log2tab;
     E->a_out = a_out; E->a_cap = a_cap; E->res = res_out; E->ctxo = ctx_out;
     const int s = W < H ? W : H;
     vt_t V;

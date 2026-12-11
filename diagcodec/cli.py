@@ -107,8 +107,13 @@ def cmd_encode(args):
     if args.inter and args.topology != "lscan":
         raise SystemExit("--inter so e suportado com --topology lscan")
     log(f"backend: {backend_info(w, h, args.inter, TOPOLOGIES.index(args.topology))}")
+    exps = [f"{k}={v}" for k, v in (("curve-tol", args.exp_curve_tol), ("curve-bias", args.exp_curve_bias))
+            if v is not None] + (["chroma-tol-1x"] if args.exp_chroma_tol_1x else [])
+    if exps:
+        log(f"variantes experimentais do encoder: {', '.join(exps)}")
     data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
-                      progress=Progress(), topology=args.topology)
+                      progress=Progress(), topology=args.topology, curve_tol=args.exp_curve_tol,
+                      curve_bias=args.exp_curve_bias, chroma_tol_1x=args.exp_chroma_tol_1x)
     log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
     with open(dst, "wb") as f:
         f.write(data)
@@ -208,6 +213,13 @@ def main(argv=None):
                    help="percurso da imagem (padrao: lscan, estavel). fib, lscan_ext e bresenham_ext sao "
                         "(experimental): gravam DGC2 e nao usam --inter")
     e.add_argument("--stats", action="store_true", help="resumo final (tamanhos, PSNR, erro maximo)")
+    e.add_argument("--exp-curve-tol", type=int, default=None, metavar="N",
+                   help="(experimental) erro maximo das formulas, limitado a T de cada canal (padrao: T); "
+                        "valores menores reduzem listras e deriva com T alto")
+    e.add_argument("--exp-curve-bias", type=int, default=None, metavar="N",
+                   help="(experimental) rejeita formulas com erro medio acima de N no segmento (padrao: sem limite)")
+    e.add_argument("--exp-chroma-tol-1x", action="store_true",
+                   help="(experimental) com YCoCg-R, Co e Cg usam T em vez de 2*T")
     e.set_defaults(fn=cmd_encode)
     d = sub.add_parser("decode", help="reconstrói a imagem")
     d.add_argument("input")

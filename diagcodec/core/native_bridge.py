@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 _LIB_DIR = Path(__file__).resolve().parent.parent / "native" / "lib"
 _NAME = ("diagcodec_native.dll" if os.name == "nt" else "libdiagcodec_native.so")
 
@@ -32,7 +32,8 @@ def _load():
         vp = ctypes.c_void_p
         lib.dc_encode_channel.restype = ctypes.c_int
         lib.dc_encode_channel.argtypes = [vp, vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-                                          ctypes.c_int32, vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp, ctypes.c_int32]
+                                          ctypes.c_int32, vp, vp, vp, ctypes.c_int64, vp, vp, vp, vp, ctypes.c_int32,
+                                          ctypes.c_int32, ctypes.c_int32]
         lib.dc_decode_channel.restype = ctypes.c_int
         lib.dc_decode_channel.argtypes = [vp, ctypes.c_int64, ctypes.c_int32, vp, ctypes.c_int64,
                                           vp, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, vp, vp, ctypes.c_int32]
@@ -93,7 +94,8 @@ def vt_default() -> bool:
     return os.environ.get("DGC_NATIVE_VT", "1") != "0"
 
 
-def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: bool = False, vt=None):
+def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: bool = False, vt=None,
+                   curve_tol: int = -1, curve_bias: int = -1):
     """plane: uint8 (H, W). eg: int16 (H, W) do canal G ou None. Sem modo delta.
     Retorna (stream_a, resid, ctxs, recon (H, W) uint8, (n_pacotes, n_raios)); com with_eg=True,
     acrescenta o plano de erro de predicao int16 (igual a error_plane(recon)), calculado na mesma passada."""
@@ -110,7 +112,7 @@ def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: b
         eg = np.ascontiguousarray(eg, dtype=np.int16)
     rc = lib.dc_encode_channel(_vp(orig), _vp(recon), w, h, tol, degree, _vp(eg), _vp(_LOG2),
                                _vp(a_out), len(a_out), _vp(res), _vp(ctx), _vp(counts), _vp(eg_out),
-                               1 if (vt_default() if vt is None else vt) else 0)
+                               1 if (vt_default() if vt is None else vt) else 0, curve_tol, curve_bias)
     if rc != 0:
         raise ValueError(f"dc_encode_channel falhou ({rc})")
     ret = (a_out[:counts[0]].tobytes(), res[:counts[1]].tobytes(), ctx[:counts[1]].tobytes(),

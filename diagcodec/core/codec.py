@@ -142,9 +142,17 @@ def _ray_args(tb, it):
 
 def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
            ycocg: bool = False, interch: bool = True, progress=None,
-           topology: str = "lscan") -> tuple[bytes, dict]:
+           topology: str = "lscan", curve_tol=None, curve_bias=None,
+           chroma_tol_1x: bool = False) -> tuple[bytes, dict]:
     """tol: 3 tolerancias por canal. ycocg (so RGB e T>0): croma com 2*T, sem garantia de L_inf.
-    progress(estagio, canal, feito, total) e opcional e so informa o andamento."""
+    progress(estagio, canal, feito, total) e opcional e so informa o andamento.
+
+    Variantes experimentais (so do encoder; formato e decoder iguais):
+      curve_tol: erro maximo das formulas, limitado a T do canal (padrao: T).
+      curve_bias: |erro medio| maximo de uma formula (padrao: sem limite).
+      chroma_tol_1x: com ycocg, Co e Cg usam T em vez de 2*T."""
+    if curve_tol is not None and curve_tol < 0 or curve_bias is not None and curve_bias < 0:
+        raise ValueError("curve_tol e curve_bias devem ser >= 0")
     if img.ndim == 2:
         img = img[:, :, None]
     h, w, ch = img.shape
@@ -152,7 +160,10 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
     ycocg = ycocg and ch == 3 and tol[0] > 0
     if ycocg:
         img = rgb_to_ycocg(img)
-        tol = (tol[0], min(2 * tol[1], 255), min(2 * tol[2], 255))
+        k = 1 if chroma_tol_1x else 2
+        tol = (tol[0], min(k * tol[1], 255), min(k * tol[2], 255))
+    ctols = tuple(-1 if curve_tol is None else min(curve_tol, t_) for t_ in tol)
+    blim = -1 if curve_bias is None else int(curve_bias)
     interch = interch and ch == 3 and not ycocg
     if topology not in TOPOLOGIES:
         raise ValueError(f"Topologia desconhecida: {topology} (use {', '.join(TOPOLOGIES)})")
@@ -164,7 +175,7 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
              "bytes_a": 0, "bytes_b": 0, "recon": np.zeros_like(img)}
     names = _names(ch, ycocg)
     if _native_ok(inter, w, h, tid):
-        _encode_native(img, tol, degree, interch, names, out, stats, progress)
+        _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols, blim)
         if ycocg:
             stats["recon"] = ycocg_to_rgb(stats["recon"])
         return b"".join(out), stats
@@ -185,12 +196,13 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
                 continue
             cur, aidx, apidx, anidx, has, prev, s, e = _ray_args(tb, it)
             args = (orig, recon, cur, aidx, apidx, anidx, has, prev, tol[c], degree)
-            res = segment_ray(*args, _EMPTY32, False, 0, eg, use_eg)
+            res = segment_ray(*args, _EMPTY32, False, 0, eg, use_eg, ctols[c], blim)
             use_delta = 0
             has_ref = bool(tb.has_ref[it])
             if has_ref and inter:
                 abs_rec = recon[cur].copy()
-                cand = segment_ray(*args, tb.refidx[s:e], True, int(tb.ref_prevs[it]), eg, use_eg)
+                cand = segment_ray(*args, tb.refidx[s:e], True, int(tb.ref_prevs[it]), eg, use_eg,
+                                   ctols[c], blim)
                 if _size(cand) < _size(res):
                     res, use_delta = cand, 1
                 else:
@@ -220,7 +232,7 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
     return b"".join(out), stats
 
 
-def _encode_native(img, tol, degree, interch, names, out, stats, progress):
+def _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols=(-1, -1, -1), blim=-1):
     """Backend nativo: G primeiro; depois R e B em paralelo (o LZMA/coder de G roda junto)."""
     ch = img.shape[2]
     order = _channel_order(ch, interch)
@@ -230,7 +242,8 @@ def _encode_native(img, tol, degree, interch, names, out, stats, progress):
 
     def stage(c, eg, want_eg=False):
         t0 = time.perf_counter()
-        r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg)
+        r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg, curve_tol=ctols[c],
+                              curve_bias=blim)
         a, rb, rc_, recon, (npk, rays) = r[:5]
         took[c] = time.perf_counter() - t0
         return (c, a, rb, rc_, recon, npk, rays), (r[5] if want_eg else None)

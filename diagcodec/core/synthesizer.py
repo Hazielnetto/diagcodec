@@ -30,10 +30,23 @@ def _saving(cum, i, length, kind):
 
 
 @njit
+def _bias_ok(target, s, length, y0, a, b, lo, blim):
+    """Variante --exp-curve-bias: rejeita formula com |erro medio| > blim no segmento (blim < 0: sem limite)."""
+    if blim < 0:
+        return True
+    acc = 0
+    for j in range(length):
+        acc += target[s + j] - pred_at(y0, a, b, j + 1, lo)
+    return abs(acc) <= blim * length
+
+
+@njit
 def segment_ray(orig, recon, cur, aidx, apidx, anidx, has, prev, tol, degree,
-                refidx, use_ref, ref_prev, eg, use_eg):
+                refidx, use_ref, ref_prev, eg, use_eg, ctol=-1, blim=-1):
     """Codifica o raio e escreve a reconstrucao em `recon`.
 
+    ctol: tolerancia das formulas (variante --exp-curve-tol; <0 = tol). blim: variante --exp-curve-bias.
+    As duas so mudam as escolhas do encoder; o formato e o decoder sao os mesmos.
     Retorna (kinds, lens, aq, bq, npk, resid, ctxs, nres); so os primeiros npk/nres valem."""
     n = len(cur)
     kinds = np.empty(n, dtype=np.int64)
@@ -58,6 +71,7 @@ def segment_ray(orig, recon, cur, aidx, apidx, anidx, has, prev, tol, degree,
         for i in range(n):
             target[i] = orig[cur[i]]
     cum = cost_cum(orig, recon, cur, aidx, apidx, anidx, has, prev, tol, eg, use_eg)
+    ft = tol if ctol < 0 else ctol
 
     run = 0
     i = 0
@@ -69,23 +83,23 @@ def segment_ray(orig, recon, cur, aidx, apidx, anidx, has, prev, tol, degree,
         best_a = 0
         best_b = 0
 
-        lc = count_const(target, i, rest, y0, tol)
+        lc = count_const(target, i, rest, y0, ft)
         if lc > 0:
             sav = _saving(cum, i, lc, CONST)
-            if sav > 0 and sav > best_sav:
+            if sav > 0 and sav > best_sav and _bias_ok(target, i, lc, y0, 0, 0, lo, blim):
                 best_sav, best_len, best_kind, best_a, best_b = sav, lc, CONST, 0, 0
         if degree >= 1:
-            a, ll = fit_linear_int(target, i, rest, y0, tol, lo)
+            a, ll = fit_linear_int(target, i, rest, y0, ft, lo)
             if ll > 0:
                 sav = _saving(cum, i, ll, LIN)
-                if sav > 0 and sav > best_sav:
+                if sav > 0 and sav > best_sav and _bias_ok(target, i, ll, y0, a, 0, lo, blim):
                     best_sav, best_len, best_kind, best_a, best_b = sav, ll, LIN, a, 0
             for deg in range(1, degree + 1):
-                ok, a, b, ll = fit_poly(target, i, rest, y0, tol, deg, lo)
+                ok, a, b, ll = fit_poly(target, i, rest, y0, ft, deg, lo)
                 if ok:
                     kd = LIN if deg == 1 else QUAD
                     sav = _saving(cum, i, ll, kd)
-                    if sav > 0 and sav > best_sav:
+                    if sav > 0 and sav > best_sav and _bias_ok(target, i, ll, y0, a, b, lo, blim):
                         best_sav, best_len, best_kind, best_a, best_b = sav, ll, kd, a, b
 
         if best_len > 0:
