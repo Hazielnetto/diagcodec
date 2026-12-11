@@ -100,3 +100,42 @@ def test_nativo_igual_ao_numba(monkeypatch, kw, tol, ycocg):
     monkeypatch.setattr(codec, "NATIVE_ENABLED", False)
     py, _ = codec.encode(img, (tol,) * 3, ycocg=ycocg, **kw)
     assert nat == py
+
+
+# ----------------------- niveis ultra (corrigido) e ultra-legacy na CLI -----------------------
+def _rgb_scene():
+    y, x = np.mgrid[0:90, 0:140]
+    sky = np.stack([40 + 0.2 * y, 110 + 0.3 * y, 150 + 0.1 * x], axis=2)
+    rock = np.stack([170 + 0.3 * x, 80 + 0.2 * y, 50 + 0.1 * y], axis=2)
+    img = np.where(((x - 90) ** 2 + (y - 70) ** 2 < 1500)[:, :, None], rock, sky)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("level", ["ultra", "ultra-legacy"])
+def test_cli_niveis_ultra(tmp_path, level):
+    from PIL import Image
+
+    from diagcodec.cli import LEVELS, main
+
+    img = _rgb_scene()
+    src = tmp_path / "in.png"
+    Image.fromarray(img).save(src)
+    main(["encode", level, str(src), str(tmp_path / "out")])
+    data = (tmp_path / "out.digc").read_bytes()
+    tol, ycocg, opts = LEVELS[level]
+    expected, _ = codec.encode(img, (tol,) * 3, ycocg=ycocg, **opts)
+    assert data == expected
+    main(["decode", str(tmp_path / "out.digc"), str(tmp_path / "out.png")])
+    assert np.asarray(Image.open(tmp_path / "out.png")).shape == img.shape
+
+
+def test_ultra_corrigido_x_legacy():
+    from diagcodec.cli import LEVELS
+
+    img = _rgb_scene()
+    assert LEVELS["ultra-legacy"][2] == {} and LEVELS["ultra"][2] != {}
+    legacy, _ = codec.encode(img, (16,) * 3, ycocg=True)
+    fixed, _ = codec.encode(img, (16,) * 3, ycocg=True, **LEVELS["ultra"][2])
+    err = lambda d: np.abs(codec.decode(d).astype(int) - img.astype(int))  # noqa: E731
+    assert err(fixed).max() <= 3 * 16  # T em Y, Co e Cg: erro RGB limitado a 3T
+    assert err(fixed).mean() <= err(legacy).mean()

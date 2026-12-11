@@ -80,6 +80,28 @@ seguido, por canal (ordem G, R, B no modo inter-canal), de `len(A) u32, len(B) u
 | `--ycocg` | RGB com `T > 0` via YCoCg-R de 8 bits; croma com `2T`. **Sem garantia `L∞ ≤ T` em RGB.** Desliga o inter-canal. |
 | `--no-interch` | Desliga a predição G → R,B. |
 | `--inter` | Modo delta inter-esquadro por raio (1 bit por raio). Ganho de cerca de 1% em fotos; desligado por padrão. |
+| `--exp-curve-tol N` | (experimental) erro máximo das fórmulas, limitado a `T`; o resto vai para resíduo 2D. Só muda o encoder. |
+| `--exp-curve-bias N` | (experimental) rejeita fórmulas com erro médio acima de `N` no segmento. Só muda o encoder. |
+| `--exp-chroma-tol-1x` | (experimental) com YCoCg-R, croma com `T` em vez de `2T`. |
+
+### Níveis `ultra` e `ultra-legacy`
+
+O `ultra` usa YCoCg-R com `T=16`. Na versão anterior, hoje `ultra-legacy`, a croma usava `2T` e as fórmulas
+constantes atravessavam a imagem inteira no plano Cg: a faixa desse plano numa foto (~40 níveis) cabe na janela
+de `±32`. O Cg reconstruído ficava quase plano, o vermelho virava oliva (viés RGB de −7,7/+6,5/−5,4) e apareciam
+listras ao longo dos raios. O `ultra` atual usa `--exp-curve-bias 1 --exp-chroma-tol-1x`, só no encoder: o
+formato e o decoder não mudaram, e arquivos antigos continuam abrindo.
+
+Medido contra o JPG original de uma foto de 7024×12480 (87,7 MP):
+
+| Nível | Tamanho | PSNR | Viés R/G/B | Erro máx. |
+| --- | ---: | ---: | ---: | ---: |
+| `high-1` (RGB, `T=8`) | 16,3 MB | 37,0 dB | +0,2/+0,1/0,0 | 8 |
+| `ultra` | 5,3 MB | 32,2 dB | −0,4/−0,4/+0,1 | 47 |
+| `ultra-legacy` | 3,8 MB | 24,7 dB | −7,7/+6,5/−5,4 | 77 |
+
+Outras combinações medidas (variantes experimentais): `--exp-curve-bias 1 --exp-curve-tol 8` dá 7,1 MB e 33,8 dB;
+`--exp-curve-tol 4 --exp-curve-bias 1 --exp-chroma-tol-1x` dá 9,7 MB e 33,9 dB, com menos listras finas.
 
 ## CLI
 

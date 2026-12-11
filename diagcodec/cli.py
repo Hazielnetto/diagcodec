@@ -12,13 +12,18 @@ from .metrics.evaluator import evaluate
 
 DEFAULT_EXT = ".digc"
 
-# nivel -> (tolerancia T, usa YCoCg-R). Medidos em fotos: cada degrau reduz o arquivo ~9-14%.
+# nivel -> (tolerancia T, usa YCoCg-R, opcoes do encoder). Medidos em fotos: cada degrau reduz o arquivo ~9-14%.
+# ultra: com T alto na croma as formulas constantes achatavam o plano Cg (faixa ~40 niveis < janela de 2T+1),
+# o que deixava a rocha vermelha oliva e criava listras. A correcao limita o vies das formulas e usa T na croma.
+# ultra-legacy mantem o comportamento anterior para comparacao (politica do repositorio: nada e removido).
+_ULTRA_FIX = {"curve_bias": 1, "chroma_tol_1x": True}
 LEVELS = {
-    "lossless": (0, False),
-    "light-1": (1, False), "light-2": (2, False), "light-3": (3, False),
-    "mid-1": (4, False), "mid-2": (5, False), "mid-3": (6, False),
-    "high-1": (8, False), "high-2": (10, False), "high-3": (12, False),
-    "ultra": (16, True),  # YCoCg-R: sem garantia de L_inf em RGB
+    "lossless": (0, False, {}),
+    "light-1": (1, False, {}), "light-2": (2, False, {}), "light-3": (3, False, {}),
+    "mid-1": (4, False, {}), "mid-2": (5, False, {}), "mid-3": (6, False, {}),
+    "high-1": (8, False, {}), "high-2": (10, False, {}), "high-3": (12, False, {}),
+    "ultra": (16, True, _ULTRA_FIX),  # YCoCg-R: sem garantia de L_inf em RGB
+    "ultra-legacy": (16, True, {}),  # ultra anterior a correcao (desvio de cor e listras)
 }
 ALIASES = {"light": "light-1", "mid": "mid-1", "high": "high-1"}
 DEFAULT_LEVEL = "light-1"
@@ -85,7 +90,10 @@ def parse_encode_paths(paths):
 def cmd_encode(args):
     t_start = time.time()
     level, src, dst = parse_encode_paths(args.paths)
-    tol, level_ycocg = LEVELS[level]
+    tol, level_ycocg, level_opts = LEVELS[level]
+    curve_tol = args.exp_curve_tol if args.exp_curve_tol is not None else level_opts.get("curve_tol")
+    curve_bias = args.exp_curve_bias if args.exp_curve_bias is not None else level_opts.get("curve_bias")
+    chroma_1x = args.exp_chroma_tol_1x or level_opts.get("chroma_tol_1x", False)
     if args.tolerance is not None:
         tol = args.tolerance
     ycocg = args.ycocg or level_ycocg
@@ -107,13 +115,13 @@ def cmd_encode(args):
     if args.inter and args.topology != "lscan":
         raise SystemExit("--inter so e suportado com --topology lscan")
     log(f"backend: {backend_info(w, h, args.inter, TOPOLOGIES.index(args.topology))}")
-    exps = [f"{k}={v}" for k, v in (("curve-tol", args.exp_curve_tol), ("curve-bias", args.exp_curve_bias))
-            if v is not None] + (["chroma-tol-1x"] if args.exp_chroma_tol_1x else [])
+    exps = [f"{k}={v}" for k, v in (("curve-tol", curve_tol), ("curve-bias", curve_bias)) if v is not None]
+    exps += ["chroma-tol-1x"] if chroma_1x and ycocg else []
     if exps:
-        log(f"variantes experimentais do encoder: {', '.join(exps)}")
+        log(f"opcoes do encoder: {', '.join(exps)}")
     data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
-                      progress=Progress(), topology=args.topology, curve_tol=args.exp_curve_tol,
-                      curve_bias=args.exp_curve_bias, chroma_tol_1x=args.exp_chroma_tol_1x)
+                      progress=Progress(), topology=args.topology, curve_tol=curve_tol,
+                      curve_bias=curve_bias, chroma_tol_1x=chroma_1x)
     log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
     with open(dst, "wb") as f:
         f.write(data)
@@ -200,7 +208,8 @@ def main(argv=None):
     e = sub.add_parser(
         "encode", help="comprime uma imagem", usage="diagcodec encode [nivel] entrada saida [opcoes]",
         description="Niveis: lossless, light[-1..3] (padrao: light-1), mid[-1..3], high[-1..3], ultra "
-                    "(ultra usa YCoCg-R e nao garante o erro maximo em RGB).")
+                    "(ultra usa YCoCg-R e nao garante o erro maximo em RGB), ultra-legacy (ultra anterior a "
+                    "correcao de cor e listras, mantido para comparacao).")
     e.add_argument("paths", nargs="+", metavar="caminhos",
                    help="nivel opcional logo apos 'encode'; saida sem extensao recebe .digc")
     e.add_argument("--tolerance", type=int, default=None,
