@@ -20,7 +20,7 @@ from .entropy import encode_symbols as _py_encode_symbols
 from .entropy import new_model, rc_init
 from .predictor import error_plane
 from .synthesizer import decode_ray, segment_ray
-from .topology import build_tables
+from .topology import TOPOLOGIES, build_tables
 
 _FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "lc": 3, "lp": 0, "pb": 0}]
 # O LZMA extremo domina o tempo de encode. Em streams B grandes ele so e tentado quando uma amostra
@@ -58,8 +58,9 @@ NATIVE_ENABLED = True
 _MAX_NATIVE_PIXELS = (1 << 31) - 1
 
 
-def _native_ok(inter: bool, w: int, h: int) -> bool:
-    return NATIVE_ENABLED and nb.available() and not inter and w * h < _MAX_NATIVE_PIXELS
+def _native_ok(inter: bool, w: int, h: int, topology_id: int = 0) -> bool:
+    return (NATIVE_ENABLED and nb.available() and not inter and topology_id == 0
+            and w * h < _MAX_NATIVE_PIXELS)
 
 
 def encode_symbols(ctxs: bytes, us: bytes) -> bytes:
@@ -113,7 +114,8 @@ def _ray_args(tb, it):
 
 
 def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
-           ycocg: bool = False, interch: bool = True, progress=None) -> tuple[bytes, dict]:
+           ycocg: bool = False, interch: bool = True, progress=None,
+           topology: str = "lscan") -> tuple[bytes, dict]:
     """tol: 3 tolerancias por canal. ycocg (so RGB e T>0): croma com 2*T, sem garantia de L_inf.
     progress(estagio, canal, feito, total) e opcional e so informa o andamento."""
     if img.ndim == 2:
@@ -125,16 +127,21 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
         img = rgb_to_ycocg(img)
         tol = (tol[0], min(2 * tol[1], 255), min(2 * tol[2], 255))
     interch = interch and ch == 3 and not ycocg
-    out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch)]
+    if topology not in TOPOLOGIES:
+        raise ValueError(f"Topologia desconhecida: {topology} (use {', '.join(TOPOLOGIES)})")
+    tid = TOPOLOGIES.index(topology)
+    if inter and tid:
+        raise ValueError("inter (modo delta) so e suportado com a topologia lscan")
+    out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch, tid)]
     stats = {"segments": 0, "residual_px": 0, "delta_rays": 0, "rays": 0,
              "bytes_a": 0, "bytes_b": 0, "recon": np.zeros_like(img)}
     names = _names(ch, ycocg)
-    if _native_ok(inter, w, h):
+    if _native_ok(inter, w, h, tid):
         _encode_native(img, tol, degree, interch, names, out, stats, progress)
         if ycocg:
             stats["recon"] = ycocg_to_rgb(stats["recon"])
         return b"".join(out), stats
-    tb = build_tables(w, h)
+    tb = build_tables(w, h, topology)
     step = max(1, tb.n_items // 100)
     eg = _EMPTY
     for c in _channel_order(ch, interch):
@@ -280,11 +287,13 @@ def _size(res) -> int:
 
 
 def decode(data: bytes, progress=None) -> np.ndarray:
-    w, h, ch, ycocg, inter, interch, tol, pos = bs.unpack_header(data)
-    if _native_ok(inter, w, h):
+    w, h, ch, ycocg, inter, interch, tol, pos, tid = bs.unpack_header(data)
+    if inter and tid:
+        raise ValueError("Arquivo .digc invalido: modo delta so existe na topologia lscan")
+    if _native_ok(inter, w, h, tid):
         return _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress)
     img = np.zeros((h, w, ch), dtype=np.uint8)
-    tb = build_tables(w, h)
+    tb = build_tables(w, h, TOPOLOGIES[tid])
     nbytes = (tb.n_flags + 7) // 8 if inter else 0
     names = _names(ch, ycocg)
     step = max(1, tb.n_items // 100)

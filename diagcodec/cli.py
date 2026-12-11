@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 
 from .core.codec import decode, encode
+from .core.topology import TOPOLOGIES
 from .metrics.evaluator import evaluate
 
 DEFAULT_EXT = ".digc"
@@ -101,8 +102,10 @@ def cmd_encode(args):
         log("aviso: com YCoCg-R o erro maximo por pixel em RGB pode passar de T")
 
     t0 = time.time()
+    if args.inter and args.topology != "lscan":
+        raise SystemExit("--inter so e suportado com --topology lscan")
     data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
-                      progress=Progress())
+                      progress=Progress(), topology=args.topology)
     log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
     with open(dst, "wb") as f:
         f.write(data)
@@ -196,6 +199,8 @@ def main(argv=None):
     e.add_argument("--inter", action="store_true", help="habilita modo delta inter-esquadro")
     e.add_argument("--ycocg", action="store_true", help="RGB lossy via YCoCg-R (sem garantia de L_inf)")
     e.add_argument("--no-interch", action="store_true", help="desliga predicao inter-canal G->R,B")
+    e.add_argument("--topology", choices=TOPOLOGIES, default="lscan",
+                   help="percurso da imagem (padrao: lscan; os demais gravam DGC2 e nao usam --inter)")
     e.add_argument("--stats", action="store_true", help="resumo final (tamanhos, PSNR, erro maximo)")
     e.set_defaults(fn=cmd_encode)
     d = sub.add_parser("decode", help="reconstrói a imagem")
