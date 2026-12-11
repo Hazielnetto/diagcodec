@@ -6,7 +6,7 @@ import time
 import numpy as np
 from PIL import Image
 
-from .core.codec import decode, encode
+from .core.codec import backend_info, backend_of, decode, encode
 from .core.topology import TOPOLOGIES
 from .metrics.evaluator import evaluate
 
@@ -44,7 +44,8 @@ class Progress:
         self.last = -10
         self.t0 = time.time()
 
-    def __call__(self, stage, name, done, total):
+    def __call__(self, stage, name, done, total, elapsed=None):
+        """elapsed: tempo real do canal, quando o backend so avisa no fim (nativo, canais em paralelo)."""
         if self.key != (stage, name):
             self.key, self.t0, self.last = (stage, name), time.time(), -10
         pct = 100 * done // max(total, 1)
@@ -58,7 +59,8 @@ class Progress:
         print(f"{cr}[diagcodec] {stage} canal {name:<2} [{bar}] {pct:3d}% ({done}/{total})",
               end=end, file=sys.stderr, flush=True)
         if done >= total:
-            log(f"canal {name} concluido em {time.time() - self.t0:.1f}s")
+            took = time.time() - self.t0 if elapsed is None else elapsed
+            log(f"canal {name} concluido em {took:.1f}s")
 
 
 def load_image(path: str) -> np.ndarray:
@@ -104,6 +106,7 @@ def cmd_encode(args):
     t0 = time.time()
     if args.inter and args.topology != "lscan":
         raise SystemExit("--inter so e suportado com --topology lscan")
+    log(f"backend: {backend_info(w, h, args.inter, TOPOLOGIES.index(args.topology))}")
     data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
                       progress=Progress(), topology=args.topology)
     log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
@@ -129,6 +132,7 @@ def cmd_decode(args):
     with open(args.input, "rb") as f:
         data = f.read()
     log(f"lendo {args.input}: {len(data)} bytes")
+    log(f"backend: {backend_of(data)}")
     img = decode(data, progress=Progress())
     h, w = img.shape[:2]
     log(f"decodificado em {time.time() - t_start:.1f}s: {w}x{h} {'L' if img.ndim == 2 else 'RGB'}")
@@ -147,6 +151,7 @@ def cmd_view(args):
     with open(args.input, "rb") as f:
         data = f.read()
     t_start = time.time()
+    log(f"backend: {backend_of(data)}")
     img = decode(data, progress=Progress())
     h, w = img.shape[:2]
     log(f"decodificado em {time.time() - t_start:.1f}s: {w}x{h} {'L' if img.ndim == 2 else 'RGB'}")

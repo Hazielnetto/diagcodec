@@ -9,6 +9,7 @@ Canais RGB com inter-canal: ordem G, R, B (R e B usam o erro de predicao de G).
 """
 import lzma
 import struct
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -18,6 +19,7 @@ from . import native_bridge as nb
 from .color import rgb_to_ycocg, ycocg_to_rgb
 from .entropy import encode_symbols as _py_encode_symbols
 from .entropy import new_model, rc_init
+from .jit import HAVE_NUMBA
 from .predictor import error_plane
 from .synthesizer import decode_ray, segment_ray
 from .topology import TOPOLOGIES, build_tables
@@ -61,6 +63,31 @@ _MAX_NATIVE_PIXELS = (1 << 31) - 1
 def _native_ok(inter: bool, w: int, h: int, topology_id: int = 0) -> bool:
     return (NATIVE_ENABLED and nb.available() and not inter and topology_id == 0
             and w * h < _MAX_NATIVE_PIXELS)
+
+
+def backend_info(w: int, h: int, inter: bool = False, topology_id: int = 0) -> str:
+    """Descreve o backend que vai rodar (para o log da CLI). O nativo e o padrao; Numba/Python sao fallback."""
+    if _native_ok(inter, w, h, topology_id):
+        kern = "AVX2" if nb.active_kernels() == "avx2" else "escalar"
+        vt = "transpostos" if nb.vt_default() else "diretos"
+        return f"nativo C ({kern}, raios verticais {vt})"
+    if inter:
+        why = "--inter"
+    elif topology_id:
+        why = f"topologia experimental {TOPOLOGIES[topology_id]}"
+    elif not NATIVE_ENABLED:
+        why = "nativo desativado no codigo"
+    elif not nb.available():
+        why = "biblioteca nativa nao compilada ou DGC_NO_NATIVE=1"
+    else:
+        why = "imagem grande demais para o nativo"
+    return f"{'Numba' if HAVE_NUMBA else 'Python puro'} (fallback: {why})"
+
+
+def backend_of(data: bytes) -> str:
+    """backend_info a partir do header de um .digc."""
+    w, h, _ch, _ycocg, inter, _interch, _tol, _pos, tid = bs.unpack_header(data)
+    return backend_info(w, h, inter, tid)
 
 
 def encode_symbols(ctxs: bytes, us: bytes) -> bytes:
@@ -199,15 +226,20 @@ def _encode_native(img, tol, degree, interch, names, out, stats, progress):
     order = _channel_order(ch, interch)
     nb.active_kernels()  # inicializa dispatch e tabelas antes de criar threads
     planes = {c: np.ascontiguousarray(img[:, :, c], dtype=np.uint8) for c in order}
+    took = {}  # segundos por canal (pixels + compressao), para o log
 
     def stage(c, eg, want_eg=False):
+        t0 = time.perf_counter()
         r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg)
         a, rb, rc_, recon, (npk, rays) = r[:5]
+        took[c] = time.perf_counter() - t0
         return (c, a, rb, rc_, recon, npk, rays), (r[5] if want_eg else None)
 
     def finish(st):
         c, a, rb, rc_, recon, npk, rays = st
+        t0 = time.perf_counter()
         blob, len_a, len_b = _finish_channel(a, rb, rc_)
+        took[c] += time.perf_counter() - t0
         return c, blob, len_a, len_b, recon, npk, rays, len(rb)
 
     with ThreadPoolExecutor(max_workers=3) as ex:
@@ -227,7 +259,7 @@ def _encode_native(img, tol, degree, interch, names, out, stats, progress):
         stats["residual_px"] += nres
         stats["recon"][:, :, c] = recon
         if progress is not None:
-            progress("encode", names[c], 1, 1)
+            progress("encode", names[c], 1, 1, elapsed=took[c])
 
 
 def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
@@ -242,24 +274,35 @@ def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
         parts[c] = (mode, data[pos:pos + la], data[pos + la:pos + la + lb])
         pos += la + lb
 
+    took = {c: 0.0 for c in order}  # segundos por canal (LZMA + pixels), para o log
+
     def prep(c):
+        t0 = time.perf_counter()
         mode, a_c, b_raw = parts[c]
-        return mode, _unpack(a_c), (b_raw if mode == 1 else _unpack(b_raw))
+        res = mode, _unpack(a_c), (b_raw if mode == 1 else _unpack(b_raw))
+        took[c] += time.perf_counter() - t0
+        return res
+
+    def timed_decode(c, mode, a, b, eg, with_eg=False):
+        t0 = time.perf_counter()
+        res = nb.decode_channel(a, mode, b, w, h, tol[c], eg, with_eg=with_eg)
+        took[c] += time.perf_counter() - t0
+        return res
 
     def dec(c, eg):
         mode, a, b = prep(c)
-        return nb.decode_channel(a, mode, b, w, h, tol[c], eg)
+        return timed_decode(c, mode, a, b, eg)
 
     img = np.zeros((h, w, ch), dtype=np.uint8)
     with ThreadPoolExecutor(max_workers=3) as ex:
         if interch:
             pre = {c: ex.submit(prep, c) for c in order[1:]}  # LZMA de R e B enquanto G decodifica
             mode_g, a_g, b_g = prep(order[0])
-            rec_g, eg = nb.decode_channel(a_g, mode_g, b_g, w, h, tol[order[0]], None, with_eg=True)
+            rec_g, eg = timed_decode(order[0], mode_g, a_g, b_g, None, with_eg=True)
 
             def dec_rest(c):
                 mode, a, b = pre[c].result()
-                return nb.decode_channel(a, mode, b, w, h, tol[c], eg)
+                return timed_decode(c, mode, a, b, eg)
 
             futs = {c: ex.submit(dec_rest, c) for c in order[1:]}
             planes = {order[0]: rec_g, **{c: f.result() for c, f in futs.items()}}
@@ -269,7 +312,7 @@ def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
     for c in order:
         img[:, :, c] = planes[c]
         if progress is not None:
-            progress("decode", names[c], 1, 1)
+            progress("decode", names[c], 1, 1, elapsed=took[c])
     if ycocg:
         img = ycocg_to_rgb(img)
     return img[:, :, 0] if ch == 1 else img
