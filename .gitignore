@@ -243,5 +243,26 @@ sample_4k*
 Sunrise.*
 teste*
 saida.*
+
+# Pasta de imagens de amostra: so a lena.bmp e versionada (usada no README e nos benchmarks)
+imagens/*
+!imagens/lena.bmp
+
+# Saidas de encode/decode e imagens soltas na raiz (nao fazem parte do projeto)
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.tif
+/*.tiff
+
+# Build nativo (DLL/objetos gerados por python -m diagcodec.native.build)
+diagcodec/native/lib/
+*.o
+*.obj
+*.dll
+*.dylib
+
+# Arquivos codificados pelo codec (.digc) e o formato .dgc de outro programa
 *.digc
 *.dgc
