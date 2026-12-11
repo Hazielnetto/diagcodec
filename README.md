@@ -95,6 +95,9 @@ diagcodec encode entrada.png saida.digc --tolerance 0 --no-interch
 
 # Decodificação
 diagcodec decode saida.digc reconstruida.png
+
+# Abrir direto em uma janela, sem gravar outro formato (Esc ou q fecha)
+diagcodec view saida.digc
 ```
 
 Entradas aceitas: 8 bits por canal, modos `L` e `RGB`. Outros modos (`RGBA`, `P`, `CMYK`, 16 bits) são

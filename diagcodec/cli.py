@@ -138,6 +138,49 @@ def cmd_decode(args):
         print(f"Tempo total: {time.time() - t_start:.1f}s")
 
 
+def cmd_view(args):
+    """Abre o .digc direto em uma janela: decodifica em memoria, sem gravar outro formato."""
+    import os
+    with open(args.input, "rb") as f:
+        data = f.read()
+    t_start = time.time()
+    img = decode(data, progress=Progress())
+    h, w = img.shape[:2]
+    log(f"decodificado em {time.time() - t_start:.1f}s: {w}x{h} {'L' if img.ndim == 2 else 'RGB'}")
+    pil = Image.fromarray(img)
+    try:
+        import tkinter as tk
+
+        from PIL import ImageTk
+    except ImportError:  # sem Tk: usa o visualizador padrao do sistema (grava um temporario)
+        pil.show()
+        return
+    root = tk.Tk()
+    root.title(f"{os.path.basename(args.input)} - {w}x{h}")
+    k0 = min(1.0, root.winfo_screenwidth() * 0.9 / w, root.winfo_screenheight() * 0.85 / h)
+    root.geometry(f"{max(1, int(w * k0))}x{max(1, int(h * k0))}")
+    label = tk.Label(root, bd=0, highlightthickness=0)
+    label.pack(fill="both", expand=True)
+    state = {"size": None, "photo": None}
+    box = getattr(Image, "Resampling", Image).BOX
+
+    def render(_event=None):
+        k = min(max(1, label.winfo_width()) / w, max(1, label.winfo_height()) / h)
+        size = (max(1, int(w * k)), max(1, int(h * k)))
+        if size == state["size"]:
+            return
+        state["size"] = size
+        state["photo"] = ImageTk.PhotoImage(pil if size == (w, h) else pil.resize(size, box))
+        label.configure(image=state["photo"])
+
+    label.bind("<Configure>", render)
+    for key in ("<Escape>", "q"):
+        root.bind(key, lambda _e: root.destroy())
+    if args.auto_close:
+        root.after(args.auto_close, root.destroy)
+    root.mainloop()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="diagcodec")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -160,6 +203,10 @@ def main(argv=None):
     d.add_argument("output")
     d.add_argument("--stats", action="store_true", help="resumo final da decodificacao")
     d.set_defaults(fn=cmd_decode)
+    v = sub.add_parser("view", help="abre um .digc direto em uma janela (sem gravar outro formato)")
+    v.add_argument("input")
+    v.add_argument("--auto-close", type=int, default=0, help=argparse.SUPPRESS)
+    v.set_defaults(fn=cmd_view)
     args = p.parse_args(argv)
     args.fn(args)
 
