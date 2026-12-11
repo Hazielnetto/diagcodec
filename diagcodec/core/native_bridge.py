@@ -88,8 +88,9 @@ def _vp(a):
 
 
 def vt_default() -> bool:
-    """Variante VT (raios verticais transpostos): DGC_NATIVE_VT=1. Padrao: desligada."""
-    return os.environ.get("DGC_NATIVE_VT") == "1"
+    """Raios verticais em espaco transposto (VT): padrao desde a v3. DGC_NATIVE_VT=0 volta ao percurso
+    vertical direto (variante preservada para comparacao). As duas saidas sao byte a byte identicas."""
+    return os.environ.get("DGC_NATIVE_VT", "1") != "0"
 
 
 def encode_channel(plane: np.ndarray, tol: int, degree: int, eg=None, with_eg: bool = False, vt=None):

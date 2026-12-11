@@ -261,9 +261,9 @@ def test_vt_codec_arquivo_identico(monkeypatch, name, make, tol, kw):
     from diagcodec.core import codec
 
     img = make()
-    monkeypatch.delenv("DGC_NATIVE_VT", raising=False)
+    monkeypatch.setenv("DGC_NATIVE_VT", "0")  # variante direta (anterior a v3)
     base, _ = codec.encode(img, tol, **kw)
-    monkeypatch.setenv("DGC_NATIVE_VT", "1")
+    monkeypatch.delenv("DGC_NATIVE_VT")  # padrao: VT
     var, _ = codec.encode(img, tol, **kw)
     assert base == var
     assert np.array_equal(codec.decode(var), codec.decode(base))

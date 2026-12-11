@@ -35,6 +35,7 @@ compilada (ou com ABI diferente) o codec cai sozinho no Numba/Python, com saída
 | --- | --- |
 | `DGC_NO_NATIVE=1` | não carrega a biblioteca nativa (Numba/Python) |
 | `DGC_NO_AVX2=1` | usa os kernels C escalares em vez dos AVX2 |
+| `DGC_NATIVE_VT=0` | raios verticais no percurso direto, sem transposição (variante anterior à v3, mesma saída) |
 
 `--inter` e imagens com 2³¹ pixels ou mais sempre usam o caminho Python.
 
@@ -165,14 +166,18 @@ Tempos de encode em uma máquina Windows com Python 3.14 e Numba 0.68 (depois da
 O decode leva 1 s (960×720) a 16 s (33 MP). Para comparação, a versão em Python puro levava ~200 s no 960×720.
 
 Com o backend nativo (C + AVX2, três threads: G primeiro, depois R e B em paralelo), medido na Foto (7), 44,7 MP,
-em um Intel Core Ultra 7 265:
+em um Intel Core Ultra 7 265. Na v3 os raios verticais passaram a rodar em espaço transposto (VT, padrão);
+`DGC_NATIVE_VT=0` mede o percurso direto anterior. Os arquivos são byte a byte iguais nos três caminhos:
 
-| Foto (7) | Numba | Nativo |
-| --- | ---: | ---: |
-| Encode T=0 | 68,9 s | 10,7 s |
-| Encode T=4 | 23,3 s | 5,2 s |
-| Decode T=0 | 12,5 s | 1,95 s |
-| Decode T=4 | 11,5 s | 1,37 s |
+| Foto (7) | Numba | Nativo v2 (`DGC_NATIVE_VT=0`) | Nativo v3 (padrão) |
+| --- | ---: | ---: | ---: |
+| Encode T=0 | 68,9 s | 10,7–13,7 s | 10,7–13,4 s |
+| Encode T=4 | 23,3 s | 5,1 s | 3,9 s |
+| Decode T=0 | 12,5 s | 2,0 s | 1,8 s |
+| Decode T=4 | 11,5 s | 1,4 s | 1,2 s |
+
+O encode `T=0` é limitado pelo LZMA do stream B do canal G (7 a 10 s, conforme a carga da máquina), por isso não
+muda com a VT.
 
 Os tamanhos de `T=0` da tabela anterior foram medidos antes do preset 4 do LZMA para streams B maiores que 1 MB
 (encoder mais rápido, só altera o encoder): na Foto (7) o arquivo ficou em 33.389.937 B (+0,30%).
