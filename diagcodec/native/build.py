@@ -50,6 +50,7 @@ def build(verbose: bool = True) -> Path:
     LIB.mkdir(exist_ok=True)
     out = LIB / lib_name()
     objs = []
+    prof = os.environ.get("DC_PROFILE") == "1"  # contadores de ciclos em predictor.c (diagnostico)
     jobs = [(f, False) for f in BASE_SOURCES] + [(f, True) for f in AVX2_SOURCES]
     for fname, avx2 in jobs:
         src = SRC / fname
@@ -58,10 +59,14 @@ def build(verbose: bool = True) -> Path:
             cmd = base + ["/nologo", "/O2", "/std:c11", "/c", f"/I{INC}", f"/Fo{obj}", str(src)]
             if avx2:
                 cmd.append("/arch:AVX2")
+            if prof:
+                cmd.append("/DDC_PROFILE")
         else:
             cmd = base + ["-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-c", f"-I{INC}", "-o", str(obj), str(src)]
             baseline = "-mcpu=x86_64" if "ziglang" in base else "-march=x86-64"
             cmd.append("-mavx2" if avx2 else baseline)
+            if prof:
+                cmd.append("-DDC_PROFILE")
             if sys.platform != "win32":
                 cmd.append("-fPIC")
         _run(cmd, verbose)

@@ -200,7 +200,8 @@ def main(argv=None):
     e.add_argument("--ycocg", action="store_true", help="RGB lossy via YCoCg-R (sem garantia de L_inf)")
     e.add_argument("--no-interch", action="store_true", help="desliga predicao inter-canal G->R,B")
     e.add_argument("--topology", choices=TOPOLOGIES, default="lscan",
-                   help="percurso da imagem (padrao: lscan; os demais gravam DGC2 e nao usam --inter)")
+                   help="percurso da imagem (padrao: lscan, estavel). fib, lscan_ext e bresenham_ext sao "
+                        "(experimental): gravam DGC2 e nao usam --inter")
     e.add_argument("--stats", action="store_true", help="resumo final (tamanhos, PSNR, erro maximo)")
     e.set_defaults(fn=cmd_encode)
     d = sub.add_parser("decode", help="reconstrói a imagem")

@@ -104,6 +104,37 @@ Entradas aceitas: 8 bits por canal, modos `L` e `RGB`. Outros modos (`RGBA`, `P`
 rejeitados com mensagem de erro. Dimensões até 65535 × 65535. Também funciona como
 `python -m diagcodec.cli ...`.
 
+## Topologias de percurso
+
+`--topology` escolhe como a imagem é percorrida. O `lscan` é o padrão estável e grava `DGC1`; as demais são
+variantes **(experimental)**, rodam no backend Numba/Python, gravam `DGC2` (id nos bits 2..4 do byte de canais),
+não aceitam `--inter` e são cobertas pelos testes de roundtrip. O `decode` e o `view` leem a topologia do header.
+
+| `--topology` | Percurso | Status |
+| --- | --- | --- |
+| `lscan` | diagonal a 45°, "L"s até `min(W, H)`, serpentina na sobra | padrão, estável, nativo C/AVX2 |
+| `fib` | partição recursiva em blocos de Fibonacci | (experimental) |
+| `lscan_ext` | diagonal a 45°, braços do "L" até a borda real, sem serpentina | (experimental) |
+| `bresenham_ext` | diagonal de canto a canto (Bresenham), braços até a borda, micro-raios nos degraus | (experimental) |
+
+Tamanho em relação ao `lscan` (Numba para todos, T=0 / T=4):
+
+| Imagem | `fib` | `lscan_ext` | `bresenham_ext` |
+| --- | ---: | ---: | ---: |
+| 960×720 | −0,74% / −2,34% | +0,33% / +0,09% | +0,35% / +0,77% |
+| 4368×2457 | −3,42% / −2,75% | −0,00% / +0,22% | +2,70% / +2,82% |
+| 8192×5464 | −2,32% / −1,72% | −0,01% / +0,09% | +0,77% / +0,53% |
+
+O tempo não tem diferença consistente. Eliminar a serpentina não muda o tamanho, a diagonal inclinada o piora, e o
+`fib` ganha de 1,7% a 3,4% nas imagens grandes. Os três ficaram abaixo do corte de 3% para o port em C e continuam
+disponíveis só no Numba/Python.
+
+## Convenções do projeto
+
+O diagcodec é um laboratório de experimentos: ideias novas entram como variantes selecionáveis, lado a lado com o
+original, e nunca são removidas, mesmo que percam no benchmark (ficam marcadas como "(experimental)"). A política
+completa, para colaboradores e agentes, está em [`AGENTS.md`](AGENTS.md).
+
 ## Benchmarks
 
 Tamanhos em bytes. PNG da Lena e do 960×720: `optimize=True`. PNG das imagens grandes: `compress_level=6`.

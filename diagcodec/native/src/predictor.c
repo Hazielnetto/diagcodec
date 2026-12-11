@@ -12,6 +12,26 @@
 #include "kernels.h"
 #include "range_coder.h"
 
+#ifdef DC_PROFILE /* contadores de ciclos (build com DC_PROFILE=1): so para diagnostico, nao thread-safe */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+static uint64_t g_prof[16]; /* 0-3 ciclos por tipo de raio, 4-7 pixels por tipo, 9 ray_fill, 10-13 enc_load (total) por tipo */
+#define PROF_T0() uint64_t _pt0 = __rdtsc()
+#define PROF_T1() uint64_t _pt1 = __rdtsc()
+#define PROF_ADD(i) (g_prof[i] += __rdtsc() - _pt0)
+#define PROF_PIX(t, n) (g_prof[4 + (t)] += (uint64_t)(n))
+DC_API void dc_prof_reset(void) { memset(g_prof, 0, sizeof g_prof); }
+DC_API void dc_prof_get(uint64_t *out) { memcpy(out, g_prof, sizeof g_prof); }
+#else
+#define PROF_T0() ((void)0)
+#define PROF_T1() ((void)0)
+#define PROF_ADD(i) ((void)0)
+#define PROF_PIX(t, n) ((void)0)
+#endif
+
 #define MAX_L 8191
 #define MAX_CURVE_LEN 128
 #define CHK_MAIN 2048
@@ -407,8 +427,10 @@ static inline double saving(const double *cum, int64_t i, int64_t length, int ki
 /* carrega o bloco [c0, c0+cnt) e o prefixo de custos (mesma ordem de soma de cost_cum) */
 static void enc_load(enc_t *E, const dc_ray_t *R, int64_t c0, int64_t *cnt, double base, int64_t p) {
     int64_t c = i64min(R->n - c0, CHK_SIZE);
+    PROF_T0();
     *cnt = c;
     ray_fill(R, c0, c, E->cur, E->ai, E->api, E->ani, E->has);
+    PROF_ADD(9);
     const int tol = E->tol;
     E->cum[0] = base;
     for (int64_t t = 0; t < c; t++) {
@@ -422,10 +444,12 @@ static void enc_load(enc_t *E, const dc_ray_t *R, int64_t c0, int64_t *cnt, doub
         E->cum[t + 1] = (E->cum[t] + 2.0) + E->lg[i64abs(eq)];
         p = v;
     }
+    PROF_ADD(10 + R->type);
 }
 
 static void enc_ray(enc_t *E, const dc_ray_t *R) {
     const int64_t n = R->n;
+    PROF_T0();
     const int tol = E->tol, degree = E->degree;
     int64_t y0 = E->recon[R->prev];
     int64_t c0 = 0, cnt = 0, run = 0, i = 0;
@@ -516,6 +540,7 @@ static void enc_ray(enc_t *E, const dc_ray_t *R) {
         }
     }
     close_run(E, &run);
+    PROF_ADD(R->type); PROF_PIX(R->type, n);
 }
 
 /* counts[0]=bytes de A, [1]=residuos (B), [2]=pacotes, [3]=raios. Retorna 0, ou <0 em erro. */
