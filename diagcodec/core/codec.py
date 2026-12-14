@@ -16,6 +16,7 @@ import numpy as np
 
 from . import bitstream as bs
 from . import native_bridge as nb
+from . import quadtree_poly as qt
 from .color import rgb_to_ycocg, ycocg_to_rgb
 from .entropy import encode_symbols as _py_encode_symbols
 from .entropy import new_model, rc_init
@@ -65,8 +66,18 @@ def _native_ok(inter: bool, w: int, h: int, topology_id: int = 0) -> bool:
             and w * h < _MAX_NATIVE_PIXELS)
 
 
-def backend_info(w: int, h: int, inter: bool = False, topology_id: int = 0) -> str:
+def _qt_native_ok(w: int, h: int) -> bool:
+    """--exp-quadtree no nativo (quadtree + lscan mascarado). DGC_QT_NATIVE=0 forca o caminho Numba/Python."""
+    return NATIVE_ENABLED and nb.qt_enabled() and w * h < _MAX_NATIVE_PIXELS
+
+
+def backend_info(w: int, h: int, inter: bool = False, topology_id: int = 0, quadtree: bool = False) -> str:
     """Descreve o backend que vai rodar (para o log da CLI). O nativo e o padrao; Numba/Python sao fallback."""
+    if quadtree:
+        if _qt_native_ok(w, h) and not inter and not topology_id:
+            return "nativo C (--exp-quadtree: quadtree + lscan mascarado, raios verticais diretos)"
+        why = "DGC_QT_NATIVE=0" if nb.available() and NATIVE_ENABLED else "biblioteca nativa indisponivel"
+        return f"{'Numba' if HAVE_NUMBA else 'Python puro'} (fallback do --exp-quadtree: {why})"
     if _native_ok(inter, w, h, topology_id):
         kern = "AVX2" if nb.active_kernels() == "avx2" else "escalar"
         vt = "transpostos" if nb.vt_default() else "diretos"
@@ -87,7 +98,7 @@ def backend_info(w: int, h: int, inter: bool = False, topology_id: int = 0) -> s
 def backend_of(data: bytes) -> str:
     """backend_info a partir do header de um .digc."""
     w, h, _ch, _ycocg, inter, _interch, _tol, _pos, tid = bs.unpack_header(data)
-    return backend_info(w, h, inter, tid)
+    return backend_info(w, h, inter, tid, bs.is_quadtree(data))
 
 
 def encode_symbols(ctxs: bytes, us: bytes) -> bytes:
@@ -143,14 +154,16 @@ def _ray_args(tb, it):
 def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
            ycocg: bool = False, interch: bool = True, progress=None,
            topology: str = "lscan", curve_tol=None, curve_bias=None,
-           chroma_tol_1x: bool = False) -> tuple[bytes, dict]:
+           chroma_tol_1x: bool = False, exp_quadtree: bool = False) -> tuple[bytes, dict]:
     """tol: 3 tolerancias por canal. ycocg (so RGB e T>0): croma com 2*T, sem garantia de L_inf.
     progress(estagio, canal, feito, total) e opcional e so informa o andamento.
 
     Variantes experimentais (so do encoder; formato e decoder iguais):
       curve_tol: erro maximo das formulas, limitado a T do canal (padrao: T).
       curve_bias: |erro medio| maximo de uma formula (padrao: sem limite).
-      chroma_tol_1x: com ycocg, Co e Cg usam T em vez de 2*T."""
+      chroma_tol_1x: com ycocg, Co e Cg usam T em vez de 2*T.
+      exp_quadtree: quadtree de superficies polinomiais 2D por canal + lscan so nos pixels RESIDUAL
+        (flag no header DIGC; so lscan, sem inter; roda no backend Numba/Python)."""
     if curve_tol is not None and curve_tol < 0 or curve_bias is not None and curve_bias < 0:
         raise ValueError("curve_tol e curve_bias devem ser >= 0")
     if img.ndim == 2:
@@ -170,21 +183,46 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
     tid = TOPOLOGIES.index(topology)
     if inter and tid:
         raise ValueError("inter (modo delta) so e suportado com a topologia lscan")
-    out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch, tid)]
+    if exp_quadtree and (tid or inter):
+        raise ValueError("exp_quadtree so e suportado com a topologia lscan e sem inter (modo delta)")
+    out = [bs.pack_header(w, h, ch, tol, ycocg, inter, interch, tid, exp_quadtree)]
     stats = {"segments": 0, "residual_px": 0, "delta_rays": 0, "rays": 0,
              "bytes_a": 0, "bytes_b": 0, "recon": np.zeros_like(img)}
     names = _names(ch, ycocg)
-    if _native_ok(inter, w, h, tid):
-        _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols, blim)
+    qplanes = {}
+    qnat = exp_quadtree and _qt_native_ok(w, h)
+    if exp_quadtree:  # payload da quadtree de cada canal, antes dos streams do lscan
+        fit = nb.qt_encode_plane if qnat else qt.encode_plane
+
+        def qstage(c):
+            blob_q, rq, mq = fit(np.ascontiguousarray(img[:, :, c]), tol[c])
+            return (rq.ravel(), mq.ravel()), _pack(blob_q)
+
+        if qnat:
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                qres = list(ex.map(qstage, range(ch)))
+        else:
+            qres = [qstage(c) for c in range(ch)]
+        for c, (planes_c, packed) in enumerate(qres):
+            qplanes[c] = planes_c
+            out.append(struct.pack("<I", len(packed)) + packed)
+        stats["surface_px"] = sum(int(m.sum()) for _, m in qplanes.values())
+        stats["quadtree_bytes"] = sum(len(o) for o in out[1:])
+    if qnat or (not exp_quadtree and _native_ok(inter, w, h, tid)):
+        _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols, blim, qplanes or None)
         if ycocg:
             stats["recon"] = ycocg_to_rgb(stats["recon"])
         return b"".join(out), stats
-    tb = build_tables(w, h, topology)
+    tb_base = tb = build_tables(w, h, topology)
     step = max(1, tb.n_items // 100)
     eg = _EMPTY
     for c in _channel_order(ch, interch):
         orig = np.ascontiguousarray(img[:, :, c], dtype=np.int64).ravel()
         recon = np.zeros(h * w, dtype=np.int64)
+        if exp_quadtree:  # SURFACE ja reconstruida; o lscan so percorre os pixels RESIDUAL
+            qr, qm = qplanes[c]
+            tb = qt.MaskedTables(tb_base, qm)
+            recon[qm] = qr[qm]
         use_eg = interch and c != 1
         flags, body_a, body_b, body_c = [], [], bytearray(), bytearray()
         for it in range(tb.n_items):
@@ -232,8 +270,10 @@ def encode(img: np.ndarray, tol, degree: int = 2, inter: bool = False,
     return b"".join(out), stats
 
 
-def _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols=(-1, -1, -1), blim=-1):
-    """Backend nativo: G primeiro; depois R e B em paralelo (o LZMA/coder de G roda junto)."""
+def _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols=(-1, -1, -1), blim=-1,
+                   qplanes=None):
+    """Backend nativo: G primeiro; depois R e B em paralelo (o LZMA/coder de G roda junto).
+    qplanes (--exp-quadtree): {canal: (recon, mask)} das SURFACE; o lscan so roda nos pixels RESIDUAL."""
     ch = img.shape[2]
     order = _channel_order(ch, interch)
     nb.active_kernels()  # inicializa dispatch e tabelas antes de criar threads
@@ -242,8 +282,12 @@ def _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols
 
     def stage(c, eg, want_eg=False):
         t0 = time.perf_counter()
-        r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg, curve_tol=ctols[c],
-                              curve_bias=blim)
+        if qplanes is not None:
+            r = nb.encode_channel_mask(planes[c], tol[c], degree, *qplanes[c], eg, with_eg=want_eg,
+                                       curve_tol=ctols[c], curve_bias=blim)
+        else:
+            r = nb.encode_channel(planes[c], tol[c], degree, eg, with_eg=want_eg, curve_tol=ctols[c],
+                                  curve_bias=blim)
         a, rb, rc_, recon, (npk, rays) = r[:5]
         took[c] = time.perf_counter() - t0
         return (c, a, rb, rc_, recon, npk, rays), (r[5] if want_eg else None)
@@ -275,8 +319,9 @@ def _encode_native(img, tol, degree, interch, names, out, stats, progress, ctols
             progress("encode", names[c], 1, 1, elapsed=took[c])
 
 
-def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
-    """Backend nativo: desempacota os canais em paralelo; G primeiro, depois R e B em paralelo."""
+def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress, qplanes=None):
+    """Backend nativo: desempacota os canais em paralelo; G primeiro, depois R e B em paralelo.
+    qplanes (--exp-quadtree): {canal: (recon, mask)} das SURFACE ja decodificadas."""
     order = _channel_order(ch, interch)
     names = _names(ch, ycocg)
     nb.active_kernels()
@@ -298,7 +343,10 @@ def _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress):
 
     def timed_decode(c, mode, a, b, eg, with_eg=False):
         t0 = time.perf_counter()
-        res = nb.decode_channel(a, mode, b, w, h, tol[c], eg, with_eg=with_eg)
+        if qplanes is not None:
+            res = nb.decode_channel_mask(a, mode, b, w, h, tol[c], *qplanes[c], eg, with_eg=with_eg)
+        else:
+            res = nb.decode_channel(a, mode, b, w, h, tol[c], eg, with_eg=with_eg)
         took[c] += time.perf_counter() - t0
         return res
 
@@ -346,10 +394,33 @@ def decode(data: bytes, progress=None) -> np.ndarray:
     w, h, ch, ycocg, inter, interch, tol, pos, tid = bs.unpack_header(data)
     if inter and tid:
         raise ValueError("Arquivo .digc invalido: modo delta so existe na topologia lscan")
-    if _native_ok(inter, w, h, tid):
-        return _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress)
+    quad = bs.is_quadtree(data)
+    if quad and (inter or tid):
+        raise ValueError("Arquivo .digc invalido: quadtree so existe na topologia lscan sem modo delta")
+    qplanes = {}
+    qnat = quad and _qt_native_ok(w, h)
+    if quad:
+        blobs = []
+        for c in range(ch):
+            (lq,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            blobs.append(data[pos:pos + lq])
+            pos += lq
+        dec_q = nb.qt_decode_plane if qnat else qt.decode_plane
+
+        def qstage(blob):
+            qr, qm = dec_q(_unpack(blob), w, h)
+            return qr.ravel(), qm.ravel()
+
+        if qnat:
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                qplanes = dict(enumerate(ex.map(qstage, blobs)))
+        else:
+            qplanes = {c: qstage(b_) for c, b_ in enumerate(blobs)}
+    if qnat or (not quad and _native_ok(inter, w, h, tid)):
+        return _decode_native(data, pos, w, h, ch, ycocg, interch, tol, progress, qplanes or None)
     img = np.zeros((h, w, ch), dtype=np.uint8)
-    tb = build_tables(w, h, TOPOLOGIES[tid])
+    tb_base = tb = build_tables(w, h, TOPOLOGIES[tid])
     nbytes = (tb.n_flags + 7) // 8 if inter else 0
     names = _names(ch, ycocg)
     step = max(1, tb.n_items // 100)
@@ -371,6 +442,10 @@ def decode(data: bytes, progress=None) -> np.ndarray:
         ap, fi = nbytes, 0
         use_eg = interch and c != 1
         recon = np.zeros(h * w, dtype=np.int64)
+        if quad:
+            qr, qm = qplanes[c]
+            tb = qt.MaskedTables(tb_base, qm)
+            recon[qm] = qr[qm]
         for it in range(tb.n_items):
             _tick(progress, "decode", names[c], it, tb.n_items, step)
             if tb.kinds[it] == 0:

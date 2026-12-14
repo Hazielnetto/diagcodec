@@ -76,6 +76,7 @@ typedef struct {
     int type; /* 0 horizontal do esquadro, 1 vertical, 2 faixa residual W>H, 3 faixa residual H>W */
     int W, H, s, k;
     int64_t n, nb, prev;
+    int64_t off; /* sub-raio (variante --exp-quadtree): pixels [off, off + n) do raio original */
     int ptype; /* tipo original do raio (so para os contadores de profile) */
 } dc_ray_t;
 
@@ -102,13 +103,13 @@ static int topo_next(dc_topo_t *t, dc_ray_t *r, int64_t *anchor_px) {
         if (t->phase == 1 && n > 0) {
             t->phase = 2;
             r->type = 0; r->W = t->W; r->H = t->H; r->s = s; r->k = k;
-            r->n = n; r->nb = 0; r->prev = (int64_t)k * t->W + k;
+            r->n = n; r->nb = 0; r->off = 0; r->prev = (int64_t)k * t->W + k;
             return 2;
         }
         if (t->phase == 2 && n > 0) {
             t->phase = 3;
             r->type = 1; r->W = t->W; r->H = t->H; r->s = s; r->k = k;
-            r->n = n; r->nb = 0; r->prev = (int64_t)k * t->W + k;
+            r->n = n; r->nb = 0; r->off = 0; r->prev = (int64_t)k * t->W + k;
             return 2;
         }
         t->k++;
@@ -118,12 +119,12 @@ static int topo_next(dc_topo_t *t, dc_ray_t *r, int64_t *anchor_px) {
         t->strip_done = 1;
         if (t->W > t->H) {
             r->type = 2; r->W = t->W; r->H = t->H; r->s = s; r->k = 0;
-            r->nb = t->W - s; r->n = (int64_t)t->H * r->nb; r->prev = s - 1;
+            r->nb = t->W - s; r->n = (int64_t)t->H * r->nb; r->off = 0; r->prev = s - 1;
             return 2;
         }
         if (t->H > t->W) {
             r->type = 3; r->W = t->W; r->H = t->H; r->s = s; r->k = 0;
-            r->nb = t->H - s; r->n = (int64_t)t->W * r->nb; r->prev = (int64_t)(s - 1) * t->W;
+            r->nb = t->H - s; r->n = (int64_t)t->W * r->nb; r->off = 0; r->prev = (int64_t)(s - 1) * t->W;
             return 2;
         }
     }
@@ -134,6 +135,7 @@ static int topo_next(dc_topo_t *t, dc_ray_t *r, int64_t *anchor_px) {
 static void ray_fill(const dc_ray_t *R, int64_t c0, int64_t cnt, int32_t *cur, int32_t *ai,
                      int32_t *api, int32_t *ani, uint8_t *has) {
     const int64_t W = R->W;
+    c0 += R->off;
     const int s = R->s;
     if (R->type == 0 || R->type == 1) {
         const int k = R->k;
@@ -842,4 +844,183 @@ DC_API int dc_error_plane(const uint8_t *recon, int32_t W, int32_t H, int16_t *e
     }
     free(C);
     return 0;
+}
+
+/* ---------- variante (experimental) --exp-quadtree: lscan so nos pixels RESIDUAL (mask == 0) ----------
+ * Espelho de core/quadtree_poly.MaskedTables: ancoras SURFACE sao puladas; cada raio vira as suas corridas maximas
+ * de pixels residuais, e cada corrida e um sub-raio (off = inicio, n = tamanho, prev = pixel anterior no raio, que e
+ * SURFACE ja reconstruido, ou o prev original). Sem VT (a saida seria a mesma). recon chega com as SURFACE prontas. */
+#define RUNS_BEGIN(Rr, SC)                                                                       \
+    {                                                                                            \
+        int64_t run_s = -1, run_prev = (Rr).prev, last_px = (Rr).prev;                           \
+        for (int64_t sc0 = 0; sc0 < (Rr).n; sc0 += CHK_SIZE) {                                   \
+            int64_t scnt = i64min((Rr).n - sc0, CHK_SIZE);                                       \
+            ray_fill(&(Rr), sc0, scnt, (SC)->cur, (SC)->ai, (SC)->api, (SC)->ani, (SC)->has);    \
+            for (int64_t st_ = 0; st_ <= scnt; st_++) {                                          \
+                const int at_end = st_ == scnt && sc0 + scnt == (Rr).n;                          \
+                if (st_ == scnt && !at_end) break;                                               \
+                const int m_ = at_end ? 1 : mask[(SC)->cur[st_]];                                \
+                if (!m_ && run_s < 0) { run_s = sc0 + st_; run_prev = last_px; }                 \
+                if (m_ && run_s >= 0) {                                                          \
+                    dc_ray_t Rs = (Rr);                                                          \
+                    Rs.off = run_s; Rs.n = sc0 + st_ - run_s; Rs.prev = run_prev;                \
+                    Rs.ptype = (Rr).type;                                                        \
+                    run_s = -1;
+#define RUNS_END                                                                                 \
+                }                                                                                \
+                if (!at_end) last_px = (SC)->cur[st_];                                           \
+            }                                                                                    \
+        }                                                                                        \
+    }
+
+DC_API int dc_encode_channel_mask(const uint8_t *orig, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
+                                  int32_t degree, const int16_t *eg, const double *log2tab,
+                                  uint8_t *a_out, int64_t a_cap, uint8_t *res_out, uint8_t *ctx_out,
+                                  int64_t *counts, int16_t *eg_out, const uint8_t *mask, int32_t curve_tol,
+                                  int32_t curve_bias) {
+    if (W < 1 || H < 1 || tol < 0 || tol > 255 || degree < 0 || degree > 2 || !mask) return -4;
+    if (curve_tol > 255) return -4;
+    kernels_ensure();
+    enc_t *E = (enc_t *)calloc(1, sizeof(enc_t));
+    chunk_t *SC = (chunk_t *)malloc(sizeof(chunk_t));
+    if (!E || !SC) { free(E); free(SC); return -3; }
+    E->orig = orig; E->recon = recon; E->tol = tol; E->degree = degree;
+    E->ctol = curve_tol < 0 ? tol : curve_tol; E->blim = curve_bias; E->eg = eg; E->egout = eg_out; E->lg = log2tab;
+    E->a_out = a_out; E->a_cap = a_cap; E->res = res_out; E->ctxo = ctx_out;
+    dc_topo_t T;
+    dc_ray_t R;
+    int64_t px;
+    topo_init(&T, W, H);
+    int kind;
+    while (!E->err && (kind = topo_next(&T, &R, &px)) != 0) {
+        if (kind == 1) {
+            if (!mask[px]) { recon[px] = orig[px]; a_put(E, orig[px]); }
+            continue;
+        }
+        RUNS_BEGIN(R, SC)
+            enc_ray(E, &Rs);
+        RUNS_END
+    }
+    int err = E->err;
+    counts[0] = E->a_len; counts[1] = E->nres; counts[2] = E->segs; counts[3] = E->rays;
+    free(E);
+    free(SC);
+    return err;
+}
+
+/* decodifica um (sub-)raio: mesmo corpo do laco de dc_decode_channel, sem VT */
+static int dec_ray_m(const uint8_t *a, int64_t a_len, int64_t *app, int32_t mode, const uint8_t *b, int64_t b_len,
+                     int64_t *bpp, dc_dec_t *D, dc_model_t *M, chunk_t *C, uint8_t *rec, int32_t tol,
+                     const int16_t *egp, int16_t *ego, const dc_ray_t *Rv) {
+    int64_t ap = *app, bp = *bpp;
+    int rc = 0;
+    const int64_t n = Rv->n;
+    int64_t y0 = rec[Rv->prev], done = 0, c0 = 0, cnt = 0;
+    while (done < n) {
+        if (ap >= a_len) { rc = -1; break; }
+        int64_t first = a[ap++];
+        int pk = (int)(first >> 6);
+        int64_t length = first & 31;
+        if (first & 0x20) {
+            if (ap >= a_len) { rc = -1; break; }
+            length |= (int64_t)a[ap++] << 5;
+        }
+        int64_t aq = 0, bq = 0;
+        if (pk == K_LIN || pk == K_QUAD) {
+            if (ap + 2 > a_len) { rc = -1; break; }
+            aq = a[ap] | ((int64_t)a[ap + 1] << 8);
+            if (aq >= 32768) aq -= 65536;
+            ap += 2;
+            if (pk == K_QUAD) {
+                if (ap + 2 > a_len) { rc = -1; break; }
+                bq = a[ap] | ((int64_t)a[ap + 1] << 8);
+                if (bq >= 32768) bq -= 65536;
+                ap += 2;
+            }
+        }
+        if (length == 0 || done + length > n) { rc = -1; break; }
+        const int64_t yb = y0;
+        int64_t pv = y0;
+        for (int64_t j = 0; j < length; j++) {
+            int64_t i = done + j;
+            if (cnt == 0 || i < c0 || i >= c0 + cnt) {
+                c0 = i;
+                cnt = i64min(n - i, CHK_SIZE);
+                ray_fill(Rv, c0, cnt, C->cur, C->ai, C->api, C->ani, C->has);
+            }
+            int64_t o = i - c0;
+            if (pk == K_LIT) {
+                int64_t p = y0;
+                int ctx = 0;
+                if (C->has[o]) {
+                    int64_t pa = rec[C->ai[o]], pap = rec[C->api[o]], pan = rec[C->ani[o]];
+                    ctx = ctx_of_grad(i64abs(p - pap) + i64abs(pa - pap) + i64abs(pa - pan));
+                    p = pred2d(p, pa, pap, pan);
+                }
+                const int64_t p2d = p;
+                if (egp) p = clip64(p + egp[C->cur[o]], 0, 255);
+                int64_t u;
+                if (mode == 1) {
+                    u = dc_dec_symbol(D, M, ctx);
+                } else {
+                    if (bp >= b_len) { rc = -1; break; }
+                    u = b[bp++];
+                }
+                int64_t eq = unzigzag(u);
+                y0 = tol == 0 ? ((p + eq) & 255) : clip64(p + eq * (2 * tol + 1), 0, 255);
+                rec[C->cur[o]] = (uint8_t)y0;
+                if (ego) ego[C->cur[o]] = (int16_t)(y0 - p2d);
+                pv = y0;
+            } else {
+                int64_t v = pred_at(yb, aq, bq, j + 1, 0);
+                rec[C->cur[o]] = (uint8_t)v;
+                if (ego) {
+                    int64_t pr = pv;
+                    if (C->has[o]) pr = pred2d(pv, rec[C->ai[o]], rec[C->api[o]], rec[C->ani[o]]);
+                    ego[C->cur[o]] = (int16_t)(v - pr);
+                }
+                pv = v;
+            }
+        }
+        if (rc) break;
+        if (pk != K_LIT) y0 = pred_at(yb, aq, bq, length, 0);
+        done += length;
+    }
+    *app = ap; *bpp = bp;
+    return rc;
+}
+
+DC_API int dc_decode_channel_mask(const uint8_t *a, int64_t a_len, int32_t mode, const uint8_t *b,
+                                  int64_t b_len, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
+                                  const int16_t *eg, int16_t *eg_out, const uint8_t *mask) {
+    if (W < 1 || H < 1 || tol < 0 || tol > 255 || (mode != 0 && mode != 1) || !mask) return -4;
+    chunk_t *C = (chunk_t *)malloc(sizeof(chunk_t));
+    chunk_t *SC = (chunk_t *)malloc(sizeof(chunk_t));
+    dc_model_t *M = (dc_model_t *)malloc(sizeof(dc_model_t));
+    if (!C || !SC || !M) { free(C); free(SC); free(M); return -3; }
+    dc_model_init(M);
+    dc_dec_t D;
+    if (mode == 1) dc_dec_init(&D, b, b_len);
+    int64_t ap = 0, bp = 0;
+    int rc = 0;
+    dc_topo_t T;
+    dc_ray_t R;
+    int64_t px;
+    topo_init(&T, W, H);
+    int kind;
+    while (rc == 0 && (kind = topo_next(&T, &R, &px)) != 0) {
+        if (kind == 1) {
+            if (mask[px]) continue;
+            if (ap >= a_len) { rc = -1; break; }
+            recon[px] = a[ap++];
+            continue;
+        }
+        RUNS_BEGIN(R, SC)
+            if (rc == 0) rc = dec_ray_m(a, a_len, &ap, mode, b, b_len, &bp, &D, M, C, recon, tol, eg, eg_out, &Rs);
+        RUNS_END
+    }
+    free(C);
+    free(SC);
+    free(M);
+    return rc;
 }

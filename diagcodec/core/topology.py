@@ -192,7 +192,7 @@ class Tables:
         self.n_flags = int(self.has_ref.sum())
 
 
-TOPOLOGIES = ("lscan", "fib", "lscan_ext", "bresenham_ext")  # indice = id gravado no header .digc (DGC2)
+TOPOLOGIES = ("lscan", "fib", "lscan_ext", "bresenham_ext")  # indice = id gravado no header .digc (DIGC)
 _SCANS = {"lscan": scan, "lscan_ext": scan_ext, "bresenham_ext": scan_bresenham}
 _CACHE: dict = {}
 

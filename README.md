@@ -5,7 +5,7 @@ Codec de imagem 8 bits (grayscale `L` ou `RGB`) no domínio espacial, com dois m
 - **Lossless** (`T = 0`): reconstrução bit-exata.
 - **Near-lossless** (`T > 0`): erro máximo por pixel e por canal estritamente `L∞ ≤ T`.
 
-Formato de saída: `.digc` (magic `DGC1`).
+Formato de saída: `.digc` (magic `DIGC`, sem numero de versao).
 
 ## Instalação
 
@@ -70,7 +70,7 @@ compilada (ou com ABI diferente) o codec cai sozinho no Numba/Python, com saída
 6. **Núcleo Numba** (`core/jit.py`). As funções de ajuste, predição, segmentação, decodificação e do
    range coder rodam compiladas com `@njit`, em aritmética `int64`.
 
-Layout do arquivo: header de 12 bytes (`DGC1`, `W` u16, `H` u16, canais+flags u8, `T` por canal u8×3),
+Layout do arquivo: header de 12 bytes (`DIGC`, `W` u16, `H` u16, canais+flags u8, `T` por canal u8×3),
 seguido, por canal (ordem G, R, B no modo inter-canal), de `len(A) u32, len(B) u32, modo_B u8, A, B`.
 
 ### Opções que mudam o formato ou a garantia
@@ -83,6 +83,7 @@ seguido, por canal (ordem G, R, B no modo inter-canal), de `len(A) u32, len(B) u
 | `--exp-curve-tol N` | (experimental) erro máximo das fórmulas, limitado a `T`; o resto vai para resíduo 2D. Só muda o encoder. |
 | `--exp-curve-bias N` | (experimental) rejeita fórmulas com erro médio acima de `N` no segmento. Só muda o encoder. |
 | `--exp-chroma-tol-1x` | (experimental) com YCoCg-R, croma com `T` em vez de `2T`. |
+| `--exp-quadtree` | (experimental) quadtree de superfícies polinomiais 2D por canal + `lscan` nos pixels residuais. Ver abaixo. |
 
 ### Níveis `ultra` e `ultra-legacy`
 
@@ -127,10 +128,53 @@ Entradas aceitas: 8 bits por canal, modos `L` e `RGB`. Outros modos (`RGBA`, `P`
 rejeitados com mensagem de erro. Dimensões até 65535 × 65535. Também funciona como
 `python -m diagcodec.cli ...`.
 
+## Comparar imagens: `diagcodec compare`
+
+```
+diagcodec compare img1 [img2 ... imgn] [--original PATH] [-verbose | --verbose]
+```
+
+Compara `.digc` (decodificado em memória) e imagens raster (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) com uma
+referência. Sem `--original`, `img1` é a referência `[ORIG]` e as demais são avaliadas contra ela; com
+`--original PATH`, a referência é `PATH` e `img1..imgn` são as variantes. Todas precisam ter as mesmas dimensões
+(`W x H`); imagens em cinza ou com alfa são promovidas a RGB.
+
+- **Terminal (sempre):** tabela com papel, arquivo, bytes em disco, bpp, `tam/orig` (bytes da imagem / bytes da
+  referência), PSNR, SSIM (janela uniforme 7x7, média dos canais), `Linf` e `L1` (erro médio absoluto), mais o
+  viés por canal em RGB (`dR dG dB`) e YCoCg (`dY dCo dCg`). Viés = média(variante − referência); positivo
+  significa variante mais clara naquele canal.
+- **`-verbose`/`--verbose`:** não abre janela; acrescenta MSE, RMSE, % de pixels idênticos e PSNR, `Linf`, `L1` e
+  viés de cada canal RGB.
+- **Janela (padrão):** alterna entre a referência e as variantes mantendo zoom e posição. `0` = referência,
+  `1..9` = imagem de mesmo índice da tabela (`#`), `Espaço`/`→` próxima, `←` anterior, roda do mouse = zoom no
+  cursor, arrastar = pan, `F` ajusta à janela, `Z` volta a 1:1. O HUD semitransparente mostra índice, nome,
+  tamanho/bpp, PSNR, SSIM, `Linf`, `L1` e vieses; `M` ou `H` o alterna e `D` mostra o mapa de erro
+  `|variante − referência|` ×8. `Esc` ou `Q` fecha.
+
+Exemplo: `diagcodec compare --original foto.png output/foto_t4.digc output/foto_t8.digc output/foto_quad.digc`.
+
+## Quadtree de superfícies `--exp-quadtree` (experimental)
+
+Variante lado a lado, desligada por padrão; o `lscan` padrão não muda. Por canal, a imagem é coberta top-down por
+blocos de 128, 64, 32 e 16 pixels. Um bloco inteiro dentro da imagem vira `SURFACE` se um polinômio 2D de grau 0, 1
+ou 2 (o menor que servir, em coordenadas normalizadas [-1, 1]²) reconstrói o bloco com `|orig - recon| <= T` no
+interior e `<= T // 2` na borda de 1 pixel. Blocos de 16x16 que não fecham, blocos parciais e as sobras de `W`/`H`
+não múltiplos de 16 ficam `RESIDUAL`. O `lscan` só percorre os pixels `RESIDUAL` e usa os `SURFACE` já
+reconstruídos como vizinhos causais.
+
+- Formato: o magic continua `DIGC`; o bit 4 do byte de canais sinaliza o payload da quadtree (por canal: `u32` de
+  tamanho + LZMA2 de `u32 n_simbolos | estrutura 2 bits/simbolo | coeficientes int16 (Q5)`), logo após o header e antes
+  dos streams do `lscan`. O `decode` e o `view` detectam o flag sozinhos.
+- Só com `--topology lscan` e sem `--inter`. Roda no backend Numba/Python (o nativo não tem esta variante).
+- `T = 0` só aceita blocos que o polinômio reproduz exatamente.
+- Cobertura: `diagcodec/tests/test_exp_quadtree.py` (roundtrip lossless, `L_inf <= T`, dimensões não múltiplas de 16,
+  RGB, cinza, YCoCg-R, decoder idêntico à reconstrução do encoder, header).
+- Benchmark (bytes e tempo contra o `lscan` puro): pendente.
+
 ## Topologias de percurso
 
-`--topology` escolhe como a imagem é percorrida. O `lscan` é o padrão estável e grava `DGC1`; as demais são
-variantes **(experimental)**, rodam no backend Numba/Python, gravam `DGC2` (id nos bits 2..4 do byte de canais),
+`--topology` escolhe como a imagem é percorrida. O `lscan` é o padrão estável e grava `DIGC` com id 0; as demais são
+variantes **(experimental)**, rodam no backend Numba/Python, tambem gravam `DIGC` (id da topologia nos bits 2..4 do byte de canais),
 não aceitam `--inter` e são cobertas pelos testes de roundtrip. O `decode` e o `view` leem a topologia do header.
 
 | `--topology` | Percurso | Status |

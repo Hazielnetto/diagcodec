@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#define DC_ABI_VERSION 4
+#define DC_ABI_VERSION 5
 
 /* flags de dc_encode_channel / dc_decode_channel */
 #define DC_FLAG_VT 1 /* variante: raios verticais em espaco transposto (saida identica ao padrao) */
@@ -44,6 +44,27 @@ DC_API int dc_decode_channel(const uint8_t *a, int64_t a_len, int32_t mode, cons
                              const int16_t *eg, int16_t *eg_out, int32_t flags);
 /* eg = recon - P2D(recon); `eg` chega zerado (ancoras ficam em 0). */
 DC_API int dc_error_plane(const uint8_t *recon, int32_t W, int32_t H, int16_t *eg);
+
+/* Variante (experimental) --exp-quadtree. Saida byte a byte identica a core/quadtree_poly.py.
+ * pinv_all / phi_all: tabelas de quadtree_poly.packed_tables (blocos 128, 64, 32, 16).
+ * qt_encode_plane: recon/mask (W*H) recebem os blocos SURFACE; syms (0 = dividir/residual, 1..3 = grau 0..2) e
+ *   coefs (int16 Q5) na ordem do bitstream; counts[0] = simbolos, [1] = coeficientes. -1: capacidade insuficiente.
+ * qt_decode_plane: -1 estrutura/coeficientes truncados ou simbolo invalido, -2 sobras.
+ * encode/decode_channel_mask: como dc_encode/decode_channel, mas so nos pixels com mask == 0 (RESIDUAL); recon
+ *   chega com os pixels SURFACE ja preenchidos. Sem VT (mesma saida). */
+DC_API int dc_qt_encode_plane(const uint8_t *plane, int32_t W, int32_t H, int32_t tol, const double *pinv_all,
+                              const int64_t *phi_all, uint8_t *recon, uint8_t *mask, uint8_t *syms,
+                              int64_t syms_cap, int16_t *coefs, int64_t coef_cap, int64_t *counts);
+DC_API int dc_qt_decode_plane(const uint8_t *syms, int64_t n_syms, const int16_t *coefs, int64_t n_coef,
+                              int32_t W, int32_t H, const int64_t *phi_all, uint8_t *recon, uint8_t *mask);
+DC_API int dc_encode_channel_mask(const uint8_t *orig, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
+                                  int32_t degree, const int16_t *eg, const double *log2tab,
+                                  uint8_t *a_out, int64_t a_cap, uint8_t *res_out, uint8_t *ctx_out,
+                                  int64_t *counts, int16_t *eg_out, const uint8_t *mask, int32_t curve_tol,
+                                  int32_t curve_bias);
+DC_API int dc_decode_channel_mask(const uint8_t *a, int64_t a_len, int32_t mode, const uint8_t *b,
+                                  int64_t b_len, uint8_t *recon, int32_t W, int32_t H, int32_t tol,
+                                  const int16_t *eg, int16_t *eg_out, const uint8_t *mask);
 
 /* Kernels de ajuste de curvas: 0 = escalar, 1 = AVX2. DGC_NO_AVX2=1 forca escalar na inicializacao. */
 DC_API int dc_active_kernels(void);

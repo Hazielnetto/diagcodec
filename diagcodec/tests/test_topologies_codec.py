@@ -32,7 +32,7 @@ def test_lossless_e_near_lossless(topology, h, w, ch):
 @pytest.mark.parametrize("topology", TOPOLOGIES)
 def test_magic_e_topologia_no_header(topology):
     data, _ = encode(_img(12, 20, 3), (0, 0, 0), topology=topology)
-    assert data[:4] == (b"DGC1" if topology == "lscan" else b"DGC2")
+    assert data[:4] == b"DIGC"
 
 
 @pytest.mark.parametrize("topology", TOPOLOGIES[1:])
@@ -50,7 +50,7 @@ def test_lscan_continua_identico_ao_formato_original():
     img = _img(30, 50, 3)
     explicit, _ = encode(img, (2, 2, 2), topology="lscan")
     default, _ = encode(img, (2, 2, 2))
-    assert explicit == default and default[:4] == b"DGC1"
+    assert explicit == default and default[:4] == b"DIGC"
 
 
 def test_inter_so_com_lscan():

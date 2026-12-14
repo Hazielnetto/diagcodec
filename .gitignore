@@ -266,3 +266,5 @@ diagcodec/native/lib/
 # Arquivos codificados pelo codec (.digc) e o formato .dgc de outro programa
 *.digc
 *.dgc
+
+/output/

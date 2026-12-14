@@ -14,7 +14,7 @@ SRC = HERE / "src"
 INC = HERE / "include"
 LIB = HERE / "lib"
 
-BASE_SOURCES = ["range_coder.c", "predictor.c"]
+BASE_SOURCES = ["range_coder.c", "predictor.c", "quadtree.c"]
 AVX2_SOURCES = ["predictor_avx2.c"]
 
 

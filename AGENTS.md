@@ -20,8 +20,8 @@ O diagcodec é um **laboratório de experimentos**, não um produto com releases
 
 ## Convenções
 
-- Extensão do arquivo codificado: **`.digc`** (`.dgc` é outro tipo de arquivo). Magic `DGC1` = `lscan` (padrão estável,
-  bitstream que não muda); `DGC2` = demais topologias, com o id nos bits 2..4 do byte de canais.
+- Extensão do arquivo codificado: **`.digc`** (`.dgc` é outro tipo de arquivo). O container `.digc` grava exclusivamente os magic bytes `DIGC` (sem número de versão). Nunca crie `DGC1`, `DGC2`, `DGC3` ou versionamento de formato no header; toda extensão ou experimento entra via bits reservados no byte de flags do próprio `DIGC`. Topologia nos bits 2..4 do byte de canais (`DGC1`/`DGC2` só são lidos, de arquivos antigos). `lscan` = padrão estável,
+  bitstream que não muda.
 - Todo modo novo precisa de teste de roundtrip: lossless bit a bit e `T > 0` com `L_inf <= T`.
 - O backend nativo deve gerar arquivos **byte a byte idênticos** aos do Numba (testes em `tests/test_native_parity.py`).
 - Resultados de benchmark, critérios de corte e decisões ficam no `README.md` e em `.kiro/plano-*.md`.

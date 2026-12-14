@@ -11,6 +11,7 @@ from .core.topology import TOPOLOGIES
 from .metrics.evaluator import evaluate
 
 DEFAULT_EXT = ".digc"
+OUTPUT_DIR = "output"  # saida sem diretorio vai para ./output (ignorada pelo git)
 
 # nivel -> (tolerancia T, usa YCoCg-R, opcoes do encoder). Medidos em fotos: cada degrau reduz o arquivo ~9-14%.
 # ultra: com T alto na croma as formulas constantes achatavam o plano Cg (faixa ~40 niveis < janela de 2T+1),
@@ -99,6 +100,9 @@ def cmd_encode(args):
     ycocg = args.ycocg or level_ycocg
     if not os.path.splitext(dst)[1]:
         dst += DEFAULT_EXT
+    if not os.path.dirname(dst):
+        dst = os.path.join(OUTPUT_DIR, dst)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
 
     img = load_image(src)
     h, w = img.shape[:2]
@@ -114,14 +118,17 @@ def cmd_encode(args):
     t0 = time.time()
     if args.inter and args.topology != "lscan":
         raise SystemExit("--inter so e suportado com --topology lscan")
-    log(f"backend: {backend_info(w, h, args.inter, TOPOLOGIES.index(args.topology))}")
+    if args.exp_quadtree and (args.inter or args.topology != "lscan"):
+        raise SystemExit("--exp-quadtree so e suportado com --topology lscan e sem --inter")
+    log(f"backend: {backend_info(w, h, args.inter, TOPOLOGIES.index(args.topology), args.exp_quadtree)}")
     exps = [f"{k}={v}" for k, v in (("curve-tol", curve_tol), ("curve-bias", curve_bias)) if v is not None]
     exps += ["chroma-tol-1x"] if chroma_1x and ycocg else []
+    exps += ["quadtree"] if args.exp_quadtree else []
     if exps:
         log(f"opcoes do encoder: {', '.join(exps)}")
     data, st = encode(img, (tol,) * 3, args.degree, args.inter, ycocg, not args.no_interch,
                       progress=Progress(), topology=args.topology, curve_tol=curve_tol,
-                      curve_bias=curve_bias, chroma_tol_1x=chroma_1x)
+                      curve_bias=curve_bias, chroma_tol_1x=chroma_1x, exp_quadtree=args.exp_quadtree)
     log(f"codificado em {time.time() - t0:.1f}s | stream A {st['bytes_a']} B | stream B {st['bytes_b']} B")
     with open(dst, "wb") as f:
         f.write(data)
@@ -137,6 +144,9 @@ def cmd_encode(args):
         print(f"Tamanho Original: {img.size} bytes -> Comprimido: {len(data)} bytes "
               f"({m['ratio']:.2f}x | {m['bpp']:.2f} bpp)")
         print(f"Raios em modo delta: {st['delta_rays']}/{st['rays']}")
+        if args.exp_quadtree:
+            print(f"Quadtree: {st['surface_px']} px em SURFACE ({100 * st['surface_px'] // max(img.size, 1)}%) | "
+                  f"payload da quadtree: {st['quadtree_bytes']} B")
         print(f"Qualidade: PSNR {m['psnr']:.2f} dB | Erro Maximo Real: {m['linf']}")
 
 
@@ -202,6 +212,25 @@ def cmd_view(args):
     root.mainloop()
 
 
+def cmd_compare(args):
+    """Tabela de metricas no terminal; sem --verbose abre tambem a janela com HUD e navegacao sincronizada."""
+    from .metrics.compare import CompareError, build_entries, format_table, format_verbose
+    try:
+        entries = build_entries(args.images, args.original)
+    except CompareError as exc:
+        raise SystemExit(f"Erro: {exc}")
+    print(format_table(entries))
+    if args.verbose:
+        print()
+        print(format_verbose(entries))
+        return
+    try:
+        from .compare_view import run_window
+        run_window(entries, auto_close=args.auto_close)
+    except ImportError:
+        log("aviso: sem Tk/Pillow ImageTk; use --verbose para so ver as metricas no terminal")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="diagcodec")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -220,7 +249,7 @@ def main(argv=None):
     e.add_argument("--no-interch", action="store_true", help="desliga predicao inter-canal G->R,B")
     e.add_argument("--topology", choices=TOPOLOGIES, default="lscan",
                    help="percurso da imagem (padrao: lscan, estavel). fib, lscan_ext e bresenham_ext sao "
-                        "(experimental): gravam DGC2 e nao usam --inter")
+                        "(experimental): gravam DIGC (id nos bits 2..4 do byte de canais) e nao usam --inter")
     e.add_argument("--stats", action="store_true", help="resumo final (tamanhos, PSNR, erro maximo)")
     e.add_argument("--exp-curve-tol", type=int, default=None, metavar="N",
                    help="(experimental) erro maximo das formulas, limitado a T de cada canal (padrao: T); "
@@ -229,6 +258,10 @@ def main(argv=None):
                    help="(experimental) rejeita formulas com erro medio acima de N no segmento (padrao: sem limite)")
     e.add_argument("--exp-chroma-tol-1x", action="store_true",
                    help="(experimental) com YCoCg-R, Co e Cg usam T em vez de 2*T")
+    e.add_argument("--exp-quadtree", action=argparse.BooleanOptionalAction, default=False,
+                   help="(experimental) quadtree de superficies polinomiais 2D (blocos 128..16) por canal; o lscan so "
+                        "codifica os pixels RESIDUAL. Flag no header DIGC; so com --topology lscan e sem --inter; "
+                        "roda no backend Numba/Python")
     e.set_defaults(fn=cmd_encode)
     d = sub.add_parser("decode", help="reconstrói a imagem")
     d.add_argument("input")
@@ -239,6 +272,20 @@ def main(argv=None):
     v.add_argument("input")
     v.add_argument("--auto-close", type=int, default=0, help=argparse.SUPPRESS)
     v.set_defaults(fn=cmd_view)
+    c = sub.add_parser(
+        "compare", help="compara imagens (.digc ou raster) com a original: tabela de metricas e janela com HUD",
+        usage="diagcodec compare img1 [img2 ... imgn] [--original PATH] [-verbose]",
+        description="Sem --original, img1 e a referencia [ORIG] e as demais sao avaliadas contra ela. Com "
+                    "--original PATH, a referencia e PATH e img1..imgn sao as variantes. Aceita .digc "
+                    "(decodificado em memoria), .png, .jpg, .jpeg, .bmp e .webp, todos com as mesmas dimensoes. "
+                    "Janela: 0-9/Espaco/setas trocam de imagem (0 = referencia) mantendo zoom e posicao; "
+                    "M ou H alterna o HUD; D alterna o mapa de erro x8; F ajusta; Z = 1:1.")
+    c.add_argument("images", nargs="+", metavar="img", help="imagens a avaliar (.digc ou raster)")
+    c.add_argument("--original", default=None, metavar="PATH", help="referencia (padrao: a primeira imagem)")
+    c.add_argument("-verbose", "--verbose", action="store_true",
+                   help="so terminal: metricas detalhadas por canal, sem abrir a janela")
+    c.add_argument("--auto-close", type=int, default=0, help=argparse.SUPPRESS)
+    c.set_defaults(fn=cmd_compare)
     args = p.parse_args(argv)
     args.fn(args)
 

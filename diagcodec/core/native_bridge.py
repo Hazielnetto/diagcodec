@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 _LIB_DIR = Path(__file__).resolve().parent.parent / "native" / "lib"
 _NAME = ("diagcodec_native.dll" if os.name == "nt" else "libdiagcodec_native.so")
 
@@ -42,6 +42,16 @@ def _load():
         lib.dc_force_kernels.argtypes = [ctypes.c_int]
         lib.dc_error_plane.restype = ctypes.c_int
         lib.dc_error_plane.argtypes = [vp, ctypes.c_int32, ctypes.c_int32, vp]
+        i32, i64 = ctypes.c_int32, ctypes.c_int64
+        lib.dc_qt_encode_plane.restype = ctypes.c_int
+        lib.dc_qt_encode_plane.argtypes = [vp, i32, i32, i32, vp, vp, vp, vp, vp, i64, vp, i64, vp]
+        lib.dc_qt_decode_plane.restype = ctypes.c_int
+        lib.dc_qt_decode_plane.argtypes = [vp, i64, vp, i64, i32, i32, vp, vp, vp]
+        lib.dc_encode_channel_mask.restype = ctypes.c_int
+        lib.dc_encode_channel_mask.argtypes = [vp, vp, i32, i32, i32, i32, vp, vp, vp, i64, vp, vp, vp, vp, vp,
+                                               i32, i32]
+        lib.dc_decode_channel_mask.restype = ctypes.c_int
+        lib.dc_decode_channel_mask.argtypes = [vp, i64, i32, vp, i64, vp, i32, i32, i32, vp, vp, vp]
         return lib
     except OSError:
         return None
@@ -146,6 +156,93 @@ def error_plane(recon: np.ndarray) -> np.ndarray:
     if lib.dc_error_plane(_vp(rc_), w, h, _vp(eg)) != 0:
         raise ValueError("dc_error_plane falhou")
     return eg.reshape(h, w)
+
+# ---------------- variante (experimental) --exp-quadtree ----------------
+def qt_enabled() -> bool:
+    """Quadtree no nativo (padrao quando a biblioteca existe; saida identica ao Numba). DGC_QT_NATIVE=0 forca o
+    caminho Numba/Python, preservado para comparacao."""
+    return available() and os.environ.get("DGC_QT_NATIVE", "1") != "0"
+
+
+def qt_encode_plane(plane: np.ndarray, tol: int):
+    """Mesmo contrato de quadtree_poly.encode_plane: (blob, recon uint8 (H, W), mask bool (H, W))."""
+    from . import quadtree_poly as qt
+    h, w = plane.shape
+    src = np.ascontiguousarray(plane, dtype=np.uint8)
+    pinv, phi = qt.packed_tables()
+    recon = np.zeros(h * w, dtype=np.uint8)
+    mask = np.zeros(h * w, dtype=np.uint8)
+    tiles = -(-w // qt.MAX_B) * -(-h // qt.MAX_B)
+    syms = np.empty(tiles * 85, dtype=np.uint8)  # 1 + 4 + 16 + 64 nos por bloco de 128
+    coefs = np.empty(6 * (h * w // (qt.MIN_B * qt.MIN_B)) + 6, dtype=np.int16)
+    counts = np.zeros(2, dtype=np.int64)
+    rc = lib.dc_qt_encode_plane(_vp(src), w, h, tol, _vp(pinv), _vp(phi), _vp(recon), _vp(mask), _vp(syms),
+                                len(syms), _vp(coefs), len(coefs), _vp(counts))
+    if rc != 0:
+        raise ValueError(f"dc_qt_encode_plane falhou ({rc})")
+    blob = qt.serialize(syms[:counts[0]], coefs[:counts[1]])
+    return blob, recon.reshape(h, w), mask.reshape(h, w).astype(bool)
+
+
+def qt_decode_plane(blob: bytes, w: int, h: int):
+    """Mesmo contrato de quadtree_poly.decode_plane: (recon uint8 (H, W), mask bool (H, W))."""
+    from . import quadtree_poly as qt
+    syms, coefs = qt.parse(blob)
+    syms = np.ascontiguousarray(syms, dtype=np.uint8)
+    coefs = np.ascontiguousarray(coefs, dtype=np.int16)
+    _, phi = qt.packed_tables()
+    recon = np.zeros(h * w, dtype=np.uint8)
+    mask = np.zeros(h * w, dtype=np.uint8)
+    rc = lib.dc_qt_decode_plane(_vp(syms), len(syms), _vp(coefs), len(coefs), w, h, _vp(phi), _vp(recon),
+                                _vp(mask))
+    if rc != 0:
+        raise ValueError(f"Quadtree .digc corrompida ({rc})")
+    return recon.reshape(h, w), mask.reshape(h, w).astype(bool)
+
+
+def encode_channel_mask(plane: np.ndarray, tol: int, degree: int, recon_q: np.ndarray, mask: np.ndarray, eg=None,
+                        with_eg: bool = False, curve_tol: int = -1, curve_bias: int = -1):
+    """encode_channel so nos pixels RESIDUAL (mask False); recon_q traz as SURFACE. Mesmo retorno de encode_channel."""
+    h, w = plane.shape
+    orig = np.ascontiguousarray(plane, dtype=np.uint8)
+    n = h * w
+    m = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+    recon = np.where(m.astype(bool), np.asarray(recon_q, dtype=np.uint8).ravel(), 0).astype(np.uint8)
+    a_out = np.empty(n + 65536, dtype=np.uint8)
+    res = np.empty(n, dtype=np.uint8)
+    ctx = np.empty(n, dtype=np.uint8)
+    counts = np.zeros(4, dtype=np.int64)
+    eg_out = np.zeros(n, dtype=np.int16) if with_eg else None
+    if eg is not None:
+        eg = np.ascontiguousarray(eg, dtype=np.int16)
+    rc = lib.dc_encode_channel_mask(_vp(orig), _vp(recon), w, h, tol, degree, _vp(eg), _vp(_LOG2), _vp(a_out),
+                                    len(a_out), _vp(res), _vp(ctx), _vp(counts), _vp(eg_out), _vp(m), curve_tol,
+                                    curve_bias)
+    if rc != 0:
+        raise ValueError(f"dc_encode_channel_mask falhou ({rc})")
+    ret = (a_out[:counts[0]].tobytes(), res[:counts[1]].tobytes(), ctx[:counts[1]].tobytes(),
+           recon.reshape(h, w), (int(counts[2]), int(counts[3])))
+    return ret + (eg_out.reshape(h, w),) if with_eg else ret
+
+
+def decode_channel_mask(a: bytes, mode: int, b: bytes, w: int, h: int, tol: int, recon_q: np.ndarray,
+                        mask: np.ndarray, eg=None, with_eg: bool = False):
+    """Inverso de encode_channel_mask."""
+    ab = np.frombuffer(a, dtype=np.uint8)
+    bb = np.frombuffer(b, dtype=np.uint8)
+    m = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+    recon = np.where(m.astype(bool), np.asarray(recon_q, dtype=np.uint8).ravel(), 0).astype(np.uint8)
+    eg_out = np.zeros(h * w, dtype=np.int16) if with_eg else None
+    if eg is not None:
+        eg = np.ascontiguousarray(eg, dtype=np.int16)
+    rc = lib.dc_decode_channel_mask(_vp(ab), len(ab), mode, _vp(bb), len(bb), _vp(recon), w, h, tol, _vp(eg),
+                                    _vp(eg_out), _vp(m))
+    if rc != 0:
+        raise ValueError(f"dc_decode_channel_mask falhou ({rc})")
+    if with_eg:
+        return recon.reshape(h, w), eg_out.reshape(h, w)
+    return recon.reshape(h, w)
+
 
 def active_kernels() -> str:
     return "avx2" if lib.dc_active_kernels() else "scalar"
